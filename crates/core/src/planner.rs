@@ -126,6 +126,7 @@ impl Plan {
 }
 
 /// Mapas de entrada, indexados por caminho relativo.
+#[derive(Clone)]
 pub struct Snapshot {
     pub base: HashMap<RelPath, BaseEntry>,
     pub local: HashMap<RelPath, LocalEntry>,
@@ -193,27 +194,16 @@ fn relocate<T>(
 }
 
 pub fn plan(snap: &Snapshot) -> Plan {
-    plan_checked(snap, |_| Ok(()))
+    plan_checked(snap.clone(), |_| Ok(()))
 }
 
 /// Como [`plan`], recusando o que o provedor não aceita: `check` recebe o
-/// caminho relativo ao par e devolve o motivo da recusa.
-pub fn plan_checked(snap: &Snapshot, check: impl Fn(&str) -> Result<(), String>) -> Plan {
-    let mut base: BTreeMap<RelPath, BaseEntry> = snap
-        .base
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let mut local: BTreeMap<RelPath, LocalEntry> = snap
-        .local
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let mut remote: BTreeMap<RelPath, RemoteEntry> = snap
-        .remote
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+/// caminho relativo ao par e devolve o motivo da recusa. Consome o snapshot:
+/// copiar os três mapas custaria dezenas de MB por ciclo em pastas grandes.
+pub fn plan_checked(snap: Snapshot, check: impl Fn(&str) -> Result<(), String>) -> Plan {
+    let mut base: BTreeMap<RelPath, BaseEntry> = snap.base.into_iter().collect();
+    let mut local: BTreeMap<RelPath, LocalEntry> = snap.local.into_iter().collect();
+    let mut remote: BTreeMap<RelPath, RemoteEntry> = snap.remote.into_iter().collect();
 
     let mut actions: Vec<Action> = Vec::new();
 
@@ -659,7 +649,7 @@ mod tests {
             ],
             vec![],
         );
-        let p = plan_checked(&s, strict);
+        let p = plan_checked(s.clone(), strict);
         assert_eq!(
             p.actions,
             vec![Action::Upload {
@@ -693,7 +683,7 @@ mod tests {
             vec![local_dir("E:", 10), x],
             vec![remote_dir("D", "DD"), remote_file("D/x", "X", "h")],
         );
-        let p = plan_checked(&s, strict);
+        let p = plan_checked(s.clone(), strict);
         assert!(p.actions.is_empty(), "{:?}", p.actions);
         assert_eq!(p.warnings.len(), 1);
     }
