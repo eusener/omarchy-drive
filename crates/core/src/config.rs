@@ -66,6 +66,10 @@ pub struct SyncPair {
 pub struct Settings {
     /// Intervalo de consulta de mudanças remotas, em segundos.
     pub poll_interval_secs: u64,
+    /// Teto do intervalo de consulta: a cada ciclo ocioso seguido o intervalo
+    /// dobra até este valor (mudanças locais continuam imediatas via inotify).
+    /// Igual ou menor que `poll_interval_secs` desliga o recuo.
+    pub poll_interval_max_secs: u64,
     /// Proteção contra exclusão em massa: acima disso, o par é pausado e
     /// pede confirmação.
     pub max_deletes_without_confirm: usize,
@@ -78,6 +82,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             poll_interval_secs: 30,
+            poll_interval_max_secs: 300,
             max_deletes_without_confirm: 50,
             parallel_transfers: 4,
             notifications: true,

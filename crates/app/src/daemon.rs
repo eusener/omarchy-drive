@@ -378,6 +378,8 @@ async fn pair_loop(
     let mut backoff = Duration::ZERO;
     let mut was_error = false;
     let mut notified_hold = false;
+    // Ciclos ociosos seguidos: alongam a espera até a próxima consulta remota.
+    let mut idle_streak: u32 = 0;
     loop {
         // Volta da suspensão: o relógio de parede andou e o monotônico não.
         let wall = last_wall.elapsed().unwrap_or_default();
@@ -427,6 +429,11 @@ async fn pair_loop(
                     notified_hold = false;
                 }
                 rerun = rep.rerun;
+                idle_streak = if rep.idle {
+                    idle_streak.saturating_add(1)
+                } else {
+                    0
+                };
             }
             Err(e) if is_auth_expired(&e) => {
                 // O motor já marcou o par; aqui marca a conta e para de ciclar
@@ -447,6 +454,7 @@ async fn pair_loop(
                 match rx.recv().await {
                     Some(PairCmd::SyncNow) => {
                         force_full = true;
+                        engine.retry_failed_now();
                         continue;
                     }
                     Some(PairCmd::ConfirmDeletes) => {
@@ -487,7 +495,7 @@ async fn pair_loop(
         let wait = if was_error {
             backoff
         } else {
-            Duration::from_secs(settings.poll_interval_secs)
+            poll_wait(&settings, idle_streak)
         };
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
@@ -504,12 +512,23 @@ async fn pair_loop(
                 }
             }
             cmd = rx.recv() => match cmd {
-                Some(PairCmd::SyncNow) => force_full = true,
+                Some(PairCmd::SyncNow) => {
+                    force_full = true;
+                    engine.retry_failed_now();
+                }
                 Some(PairCmd::ConfirmDeletes) => confirm = true,
                 None => return,
             },
         }
     }
+}
+
+/// Espera até a próxima consulta remota: o intervalo base dobra a cada ciclo
+/// ocioso seguido, até `poll_interval_max_secs`.
+fn poll_wait(settings: &Settings, idle_streak: u32) -> Duration {
+    let base = settings.poll_interval_secs.max(1);
+    let max = settings.poll_interval_max_secs.max(base);
+    Duration::from_secs(base.saturating_mul(1 << idle_streak.min(16)).min(max))
 }
 
 pub async fn run(dirs: Dirs) -> Result<()> {
@@ -571,4 +590,21 @@ pub async fn run(dirs: Dirs) -> Result<()> {
     let _ = std::fs::remove_file(&socket);
     let _ = std::fs::remove_file(&status_file);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intervalo_dobra_nos_ciclos_ociosos_ate_o_teto() {
+        let s = Settings::default(); // 30 s, teto 300 s
+        let w: Vec<u64> = (0..7).map(|n| poll_wait(&s, n).as_secs()).collect();
+        assert_eq!(w, [30, 60, 120, 240, 300, 300, 300]);
+        let fixo = Settings {
+            poll_interval_max_secs: 0,
+            ..Settings::default()
+        };
+        assert_eq!(poll_wait(&fixo, 5).as_secs(), 30);
+    }
 }
