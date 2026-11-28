@@ -74,3 +74,17 @@ pub async fn send(
     }
     bail!("número máximo de tentativas excedido")
 }
+
+/// O erro parece falta de rede (e não uma recusa do provedor)?
+pub fn looks_offline(e: &anyhow::Error) -> bool {
+    let s = format!("{e:#}").to_lowercase();
+    [
+        "error sending request",
+        "dns error",
+        "connection refused",
+        "network is unreachable",
+        "timed out",
+    ]
+    .iter()
+    .any(|k| s.contains(k))
+}

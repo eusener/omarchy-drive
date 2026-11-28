@@ -129,16 +129,7 @@ fn notify_auth_expired(settings: &Settings, account: String, label: String) {
 }
 
 fn looks_offline(e: &anyhow::Error) -> bool {
-    let s = format!("{e:#}").to_lowercase();
-    [
-        "error sending request",
-        "dns error",
-        "connection refused",
-        "network is unreachable",
-        "timed out",
-    ]
-    .iter()
-    .any(|k| s.contains(k))
+    omarchy_drive_core::http::looks_offline(e)
 }
 
 impl Supervisor {

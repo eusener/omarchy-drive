@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use omarchy_drive_core::config::{Config, Dirs, ProviderKind, SyncPair, expand_tilde};
+use omarchy_drive_core::config::{Config, Dirs, PairMode, ProviderKind, SyncPair, expand_tilde};
 use omarchy_drive_core::engine::PairEngine;
 use omarchy_drive_core::state::State;
 use omarchy_drive_core::status::{PairState, StatusDoc, StatusHub};
@@ -163,6 +163,9 @@ enum PairCmd {
         /// Sempre varre a pasta inteira (use em pastas de rede/montadas).
         #[arg(long)]
         full_scan_only: bool,
+        /// Arquivos sob demanda: monta a pasta (vazia) e baixa ao abrir.
+        #[arg(long, conflicts_with = "full_scan_only")]
+        on_demand: bool,
     },
     List,
     /// Remove o par (os arquivos locais e remotos são mantidos).
@@ -311,6 +314,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             ignore,
             download_only,
             full_scan_only,
+            on_demand,
         }) => {
             let (dirs, mut cfg) = load()?;
             if cfg.pair(&name).is_some() {
@@ -332,7 +336,11 @@ pub async fn run(cli: Cli) -> Result<()> {
                     other.local.display()
                 );
             }
-            std::fs::create_dir_all(&local)?;
+            if on_demand {
+                prepare_on_demand_dir(&local)?;
+            } else {
+                std::fs::create_dir_all(&local)?;
+            }
             let remote = remote.trim_matches('/').to_string();
             // Valida (e cria, se preciso) a pasta remota agora, para errar cedo.
             let provider =
@@ -353,6 +361,12 @@ pub async fn run(cli: Cli) -> Result<()> {
                 download_only,
                 full_scan_only,
                 paused: false,
+                mode: if on_demand {
+                    PairMode::OnDemand
+                } else {
+                    PairMode::Mirror
+                },
+                cache_max_bytes: None,
             });
             cfg.save(&dirs.config_file())?;
             println!("Par {name} criado: {}", local.display());
@@ -599,5 +613,49 @@ fn print_status(d: &StatusDoc) {
         for w in &p.warnings {
             println!("  aviso: {w}");
         }
+    }
+}
+
+/// A pasta de um par sob demanda vira ponto de montagem: precisa estar vazia
+/// (o conteúdo ficaria escondido sob a montagem). Cria a pasta se não existir.
+fn prepare_on_demand_dir(local: &std::path::Path) -> Result<()> {
+    match std::fs::read_dir(local) {
+        Ok(mut it) => {
+            if it.next().is_some() {
+                bail!(
+                    "a pasta {} não está vazia; um par sob demanda precisa de uma pasta vazia \
+                     (o conteúdo ficaria escondido sob a montagem)",
+                    local.display()
+                );
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(local)?;
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("lendo {}", local.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasta_sob_demanda_vazia_ou_ausente_e_aceita() {
+        let d = tempfile::tempdir().unwrap();
+        prepare_on_demand_dir(d.path()).unwrap();
+        let nova = d.path().join("a/b");
+        prepare_on_demand_dir(&nova).unwrap();
+        assert!(nova.is_dir());
+    }
+
+    #[test]
+    fn pasta_sob_demanda_com_conteudo_e_recusada() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("x.txt"), b"x").unwrap();
+        let e = prepare_on_demand_dir(d.path()).unwrap_err();
+        assert!(e.to_string().contains("não está vazia"), "{e}");
     }
 }

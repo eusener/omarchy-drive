@@ -108,6 +108,7 @@ omarchy-drive pair add docs     --account trabalho --local ~/OneDrive/Docs --rem
 omarchy-drive pair add fotos    --account pessoal  --local ~/Fotos --remote Fotos --download-only
 omarchy-drive pair add seletivo --account pessoal  --local ~/Drive2 --include Projetos --include Notas
 omarchy-drive pair add nas      --account pessoal  --local /mnt/nas/Drive --full-scan-only  # pasta de rede
+omarchy-drive pair add tudo     --account trabalho --local ~/OneDrive --on-demand  # sob demanda (pasta vazia)
 
 systemctl --user enable --now omarchy-drive
 omarchy bar put omarchy-drive.status --section right
@@ -126,6 +127,13 @@ documento no navegador com dois cliques. Renomear, mover ou apagar o atalho faz 
 documento no Drive (exclusão vai para a lixeira). Editar o conteúdo do atalho não tem efeito: ele é
 restaurado. Um atalho copiado de outro lugar, sem documento correspondente no Drive, é ignorado e
 aparece como aviso no status.
+
+**Arquivos sob demanda** (`--on-demand`, em desenvolvimento): a pasta do par vira uma montagem
+FUSE que mostra o drive inteiro sem ocupar espaço. Cada arquivo é baixado quando é aberto e fica
+num cache local com limite (`cache_max_bytes`, padrão 10 GiB, em `[settings]` ou por par). A pasta
+precisa estar vazia, porque o conteúdo ficaria escondido sob a montagem. Nesta versão o par é criado
+e gravado na configuração, mas o daemon ainda não o monta: ele aparece no status com erro até o
+modo ser concluído.
 
 **Na barra:** clique esquerdo abre o painel, clique direito sincroniza, clique do meio
 pausa ou retoma. No painel, as teclas são `S` (sincronizar), `P` (pausar/retomar),

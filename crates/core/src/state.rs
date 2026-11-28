@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::model::{BaseEntry, RelPath, RemoteItem};
 
 pub struct State {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 const SCHEMA: &str = r#"
@@ -150,6 +150,30 @@ impl State {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Um item da árvore remota salva.
+    pub fn remote_item(&self, id: &str) -> Result<Option<RemoteItem>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id,parent_id,name,is_dir,size,mtime_ms,rev,hash,native FROM remote WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(RemoteItem {
+                        id: r.get(0)?,
+                        parent_id: r.get(1)?,
+                        name: r.get(2)?,
+                        is_dir: r.get(3)?,
+                        size: r.get::<_, i64>(4)? as u64,
+                        mtime_ms: r.get(5)?,
+                        rev: r.get(6)?,
+                        hash: r.get(7)?,
+                        native: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     pub fn upsert_remote(&self, items: &[RemoteItem]) -> Result<()> {

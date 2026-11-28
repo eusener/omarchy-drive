@@ -1,0 +1,265 @@
+//! Cache de conteúdo de um par sob demanda: hidratação (download conferido
+//! pelo hash, uma vez por item mesmo com aberturas simultâneas), despejo dos
+//! menos usados, itens fixados e invalidação por revisão remota nova.
+//!
+//! Fica no diretório de estado (não em `~/.cache`): um arquivo com edição
+//! pendente é a única cópia daquela versão.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, bail};
+
+use super::store::CacheEntry;
+use super::view::{Node, View};
+use crate::engine::{fetch_verified, now_ms, tmp_suffix};
+use crate::model::RemoteItem;
+use crate::provider::Provider;
+use crate::state::State;
+
+/// Resultado de um despejo.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Eviction {
+    /// Inodes que saíram do cache.
+    pub evicted: Vec<u64>,
+    /// Bytes em cache depois do despejo.
+    pub used: u64,
+    /// Ainda acima do limite (só sobraram itens protegidos).
+    pub over_limit: bool,
+}
+
+pub struct ContentCache {
+    dir: PathBuf,
+    provider: Arc<dyn Provider>,
+    state: Arc<Mutex<State>>,
+    /// Uma trava por item: aberturas simultâneas esperam o mesmo download.
+    locks: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+    /// Descritores abertos por item (nunca despejados).
+    open: Mutex<HashMap<u64, usize>>,
+}
+
+impl ContentCache {
+    pub fn new(
+        dir: PathBuf,
+        provider: Arc<dyn Provider>,
+        state: Arc<Mutex<State>>,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(dir.join("natives"))
+            .with_context(|| format!("criando {}", dir.display()))?;
+        Ok(Self {
+            dir,
+            provider,
+            state,
+            locks: Mutex::new(HashMap::new()),
+            open: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn st<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        f(&mut self.state.lock().unwrap())
+    }
+
+    /// Arquivo de cache do item.
+    pub fn path(&self, ino: u64) -> PathBuf {
+        self.dir.join(ino.to_string())
+    }
+
+    fn native_path(&self, ino: u64) -> PathBuf {
+        self.dir.join("natives").join(ino.to_string())
+    }
+
+    fn lock_for(&self, ino: u64) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks.lock().unwrap().entry(ino).or_default().clone()
+    }
+
+    /// Cópia em cache utilizável para o item na revisão atual da visão?
+    pub fn is_fresh(&self, node: &Node) -> Result<bool> {
+        let Some(e) = self.st(|s| s.cache_get(node.ino))? else {
+            return Ok(false);
+        };
+        Ok((e.dirty || e.rev == node.rev) && self.path(node.ino).exists())
+    }
+
+    /// Garante o conteúdo do arquivo no disco e devolve o caminho dele.
+    /// Documentos nativos são gerados localmente, fora da contabilidade do cache.
+    pub async fn hydrate(&self, node: &Node) -> Result<PathBuf> {
+        if node.is_dir {
+            bail!("{} é uma pasta", node.name);
+        }
+        let lock = self.lock_for(node.ino);
+        let _g = lock.lock().await;
+
+        if node.native {
+            let dst = self.native_path(node.ino);
+            self.fetch_into(node, &dst).await?;
+            return Ok(dst);
+        }
+        if self.is_fresh(node)? {
+            self.touch(node.ino)?;
+            return Ok(self.path(node.ino));
+        }
+        if node.remote_id.is_none() {
+            bail!("{} ainda não tem conteúdo no provedor", node.name);
+        }
+        let dst = self.path(node.ino);
+        let hash = self.fetch_into(node, &dst).await?;
+        self.st(|s| {
+            s.cache_put(&CacheEntry {
+                ino: node.ino,
+                rev: node.rev.clone(),
+                hash: Some(hash),
+                size: std::fs::metadata(&dst)?.len(),
+                last_access: now_ms(),
+                dirty: false,
+                base_rev: None,
+            })
+        })?;
+        Ok(dst)
+    }
+
+    async fn fetch_into(&self, node: &Node, dst: &Path) -> Result<String> {
+        let item = RemoteItem {
+            id: node.remote_id.clone().context("item sem id remoto")?,
+            parent_id: None,
+            name: node.name.clone(),
+            is_dir: false,
+            size: node.size,
+            mtime_ms: node.mtime_ms,
+            rev: node.rev.clone().unwrap_or_default(),
+            hash: node.hash.clone(),
+            native: node.native,
+        };
+        let tmp = self.dir.join(format!(".tmp-{}", tmp_suffix()));
+        let hash = fetch_verified(self.provider.as_ref(), &item, &tmp).await?;
+        if let Err(e) = std::fs::rename(&tmp, dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("gravando {}", dst.display()));
+        }
+        Ok(hash)
+    }
+
+    /// Marca o item como usado agora (ordem do despejo).
+    pub fn touch(&self, ino: u64) -> Result<()> {
+        self.st(|s| {
+            if let Some(mut e) = s.cache_get(ino)? {
+                e.last_access = now_ms();
+                s.cache_put(&e)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn opened(&self, ino: u64) {
+        *self.open.lock().unwrap().entry(ino).or_default() += 1;
+    }
+
+    pub fn closed(&self, ino: u64) {
+        let mut o = self.open.lock().unwrap();
+        if let Some(n) = o.get_mut(&ino) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                o.remove(&ino);
+            }
+        }
+    }
+
+    pub fn is_open(&self, ino: u64) -> bool {
+        self.open.lock().unwrap().contains_key(&ino)
+    }
+
+    /// Libera espaço até caber em `limit`, removendo primeiro os usados há
+    /// mais tempo. Itens com edição pendente, abertos ou em `protected`
+    /// (fixados) nunca saem.
+    pub fn evict(&self, limit: u64, protected: &HashSet<u64>) -> Result<Eviction> {
+        let entries = self.st(|s| s.cache_all_by_access())?;
+        let mut used: u64 = entries.iter().map(|e| e.size).sum();
+        let mut out = Eviction::default();
+        for e in entries {
+            if used <= limit {
+                break;
+            }
+            if e.dirty || protected.contains(&e.ino) || self.is_open(e.ino) {
+                continue;
+            }
+            self.drop_copy(e.ino)?;
+            used -= e.size;
+            out.evicted.push(e.ino);
+        }
+        out.used = used;
+        out.over_limit = used > limit;
+        Ok(out)
+    }
+
+    fn drop_copy(&self, ino: u64) -> Result<()> {
+        match std::fs::remove_file(self.path(ino)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.st(|s| s.cache_remove(ino))
+    }
+
+    /// Arquivos protegidos do despejo por estarem fixados (direta ou por pasta).
+    pub fn pinned_files(&self, view: &View) -> Result<HashSet<u64>> {
+        let pins = self.st(|s| s.pinned())?;
+        Ok(pins
+            .into_iter()
+            .flat_map(|p| view.files_under(p))
+            .filter(|i| view.get(*i).is_some_and(|n| !n.native))
+            .collect())
+    }
+
+    /// Fixa ou desafixa um arquivo ou pasta. Fixar não baixa nada aqui: quem
+    /// baixa é [`sync_pins`](Self::sync_pins).
+    pub fn set_pinned(&self, ino: u64, pinned: bool) -> Result<()> {
+        self.st(|s| s.set_pinned(ino, pinned))
+    }
+
+    /// Baixa o que estiver fixado e não estiver em dia no cache (inclusive
+    /// arquivos novos em pastas fixadas e revisões remotas novas). Devolve os
+    /// inodes baixados; falhas individuais não interrompem os demais.
+    pub async fn sync_pins(&self, view: &View) -> Result<(Vec<u64>, Vec<(u64, String)>)> {
+        let mut done = Vec::new();
+        let mut failed = Vec::new();
+        let mut files: Vec<u64> = self.pinned_files(view)?.into_iter().collect();
+        files.sort();
+        for ino in files {
+            let Some(node) = view.get(ino) else { continue };
+            if self.is_fresh(node)? {
+                continue;
+            }
+            match self.hydrate(node).await {
+                Ok(_) => done.push(ino),
+                Err(e) => failed.push((ino, format!("{e:#}"))),
+            }
+        }
+        Ok((done, failed))
+    }
+
+    /// Descarta cópias limpas que não correspondem mais à visão (revisão
+    /// remota nova ou item apagado). Devolve os inodes invalidados, para o
+    /// kernel esquecer o que tinha em memória.
+    pub fn invalidate_stale(&self, view: &View) -> Result<Vec<u64>> {
+        let entries = self.st(|s| s.cache_all_by_access())?;
+        let mut out = Vec::new();
+        for e in entries {
+            if e.dirty {
+                continue;
+            }
+            let stale = match view.get(e.ino) {
+                None => true,
+                Some(n) => n.rev != e.rev,
+            };
+            if stale {
+                self.drop_copy(e.ino)?;
+                out.push(e.ino);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn used(&self) -> Result<u64> {
+        self.st(|s| s.cache_used())
+    }
+}

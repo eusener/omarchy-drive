@@ -22,3 +22,6 @@ tracing-subscriber.workspace = true
 notify.workspace = true
 chrono.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+tempfile = { workspace = true }

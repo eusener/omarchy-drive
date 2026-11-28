@@ -35,6 +35,23 @@ pub struct Account {
     pub client_id: Option<String>,
 }
 
+/// Como o par apresenta o drive na pasta local.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PairMode {
+    /// Cópia completa no disco, sincronizada nos dois sentidos.
+    #[default]
+    Mirror,
+    /// Montagem FUSE: a árvore inteira aparece e o conteúdo é baixado ao abrir.
+    OnDemand,
+}
+
+impl PairMode {
+    fn is_mirror(&self) -> bool {
+        *self == PairMode::Mirror
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncPair {
     pub name: String,
@@ -59,6 +76,20 @@ pub struct SyncPair {
     /// mudanças feitas por outras máquinas).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full_scan_only: bool,
+    /// Espelho (padrão) ou sob demanda. Configs antigas não têm o campo.
+    #[serde(default, skip_serializing_if = "PairMode::is_mirror")]
+    pub mode: PairMode,
+    /// Limite do cache de conteúdo deste par (só sob demanda); sem valor,
+    /// vale `settings.cache_max_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_max_bytes: Option<u64>,
+}
+
+impl SyncPair {
+    /// Limite efetivo do cache de conteúdo do par.
+    pub fn cache_limit(&self, settings: &Settings) -> u64 {
+        self.cache_max_bytes.unwrap_or(settings.cache_max_bytes)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +107,8 @@ pub struct Settings {
     /// Transferências simultâneas.
     pub parallel_transfers: usize,
     pub notifications: bool,
+    /// Limite padrão do cache de conteúdo dos pares sob demanda, em bytes.
+    pub cache_max_bytes: u64,
 }
 
 impl Default for Settings {
@@ -86,6 +119,7 @@ impl Default for Settings {
             max_deletes_without_confirm: 50,
             parallel_transfers: 4,
             notifications: true,
+            cache_max_bytes: 10 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -267,6 +301,50 @@ mod tests {
         assert_eq!(c.account_name_for("joão_çá+drive@x.com"), "joao-ca-drive");
         assert_eq!(c.account_name_for("..@x.com"), "conta");
         assert_eq!(c.account_name_for("semarroba"), "semarroba");
+    }
+
+    #[test]
+    fn config_antiga_sem_modo_vira_espelho() {
+        let c: Config = toml::from_str(
+            r#"
+            [[account]]
+            name = "pessoal"
+            provider = "gdrive"
+
+            [[pair]]
+            name = "drive"
+            account = "pessoal"
+            local = "/tmp/Drive"
+            "#,
+        )
+        .unwrap();
+        let p = &c.pairs[0];
+        assert_eq!(p.mode, PairMode::Mirror);
+        assert_eq!(p.cache_limit(&c.settings), 10 * 1024 * 1024 * 1024);
+        // Espelho não grava o campo: a config continua igual à de antes.
+        assert!(!toml::to_string(&c).unwrap().contains("mode"));
+    }
+
+    #[test]
+    fn modo_sob_demanda_com_limite_proprio() {
+        let c: Config = toml::from_str(
+            r#"
+            [[pair]]
+            name = "od"
+            account = "a"
+            local = "/tmp/Od"
+            mode = "on-demand"
+            cache_max_bytes = 1000
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.pairs[0].mode, PairMode::OnDemand);
+        assert_eq!(c.pairs[0].cache_limit(&c.settings), 1000);
+        assert!(
+            toml::to_string(&c)
+                .unwrap()
+                .contains("mode = \"on-demand\"")
+        );
     }
 
     #[test]

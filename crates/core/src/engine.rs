@@ -17,14 +17,11 @@ use crate::ignore::Ignore;
 use crate::model::*;
 use crate::planner::{self, Action, Plan, Snapshot};
 use crate::provider::Provider;
+use crate::remote_sync::RemoteSync;
 use crate::scan;
 use crate::state::State;
 use crate::status::{PairState, StatusHub};
 use crate::tree::RemoteTree;
-
-const KV_ROOT: &str = "root_id";
-const KV_CURSOR: &str = "cursor";
-const KV_ROOT_PATH: &str = "root_path";
 
 /// O que reler do disco num ciclo.
 #[derive(Debug, Clone)]
@@ -91,8 +88,8 @@ struct Failure {
 
 /// Espera antes de tentar de novo uma ação que falhou; dobra a cada falha
 /// seguida até `FAIL_RETRY_MAX` (ex.: arquivo bloqueado pelo provedor).
-const FAIL_RETRY_BASE: Duration = Duration::from_secs(60);
-const FAIL_RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
+pub(crate) const FAIL_RETRY_BASE: Duration = Duration::from_secs(60);
+pub(crate) const FAIL_RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
 
 /// Cota muda devagar: consulta no máximo a cada 10 minutos.
 const QUOTA_EVERY: Duration = Duration::from_secs(600);
@@ -107,7 +104,7 @@ struct Cycle {
 
 /// Sufixo único para arquivos temporários: downloads paralelos na mesma pasta
 /// não podem compartilhar o mesmo temporário.
-fn tmp_suffix() -> String {
+pub(crate) fn tmp_suffix() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     format!(
@@ -129,7 +126,7 @@ fn first_line(s: &str) -> String {
     l.chars().take(200).collect()
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -146,6 +143,36 @@ fn hostname() -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "linux".into())
+}
+
+/// Baixa `item` para `tmp`, confere o hash informado pelo provedor e aplica o
+/// mtime remoto. Devolve o hash do conteúdo. Em caso de erro, `tmp` é apagado.
+pub async fn fetch_verified(
+    provider: &dyn Provider,
+    item: &RemoteItem,
+    tmp: &Path,
+) -> Result<String> {
+    let res = async {
+        provider.download(item, tmp).await?;
+        let kind = provider.hash_kind();
+        let t = tmp.to_path_buf();
+        let got = tokio::task::spawn_blocking(move || hash_file(kind, &t)).await??;
+        if let Some(expected) = &item.hash
+            && *expected != got
+        {
+            bail!("hash do download não confere (esperado {expected}, obtido {got})");
+        }
+        if item.mtime_ms > 0 {
+            let f = std::fs::File::options().write(true).open(tmp)?;
+            f.set_modified(UNIX_EPOCH + Duration::from_millis(item.mtime_ms as u64))?;
+        }
+        Ok(got)
+    }
+    .await;
+    if res.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    res
 }
 
 /// `relatorio.pdf` → `relatorio (conflito host 2026-11-23 10-15-02).pdf`
@@ -166,6 +193,13 @@ impl PairEngine {
         settings: Settings,
         status: Arc<StatusHub>,
     ) -> Result<Self> {
+        // O motor espelho num par sob demanda baixaria o drive inteiro para o
+        // ponto de montagem: quem roda esses pares é o laço sob demanda.
+        anyhow::ensure!(
+            pair.mode == crate::config::PairMode::Mirror,
+            "o par {} é sob demanda e não roda no motor espelho",
+            pair.name
+        );
         let ignore = Ignore::new(&pair.ignore, &pair.include)?;
         let trash_dir = crate::trash::default_trash_dir().ok();
         Ok(Self {
@@ -318,75 +352,22 @@ impl PairEngine {
     // Árvore remota
     // ------------------------------------------------------------------
 
-    async fn root_id(&self) -> Result<String> {
-        let saved = self.st(|s| Ok((s.get(KV_ROOT)?, s.get(KV_ROOT_PATH)?)))?;
-        if let (Some(id), Some(path)) = saved
-            && path == self.pair.remote
-        {
-            return Ok(id);
+    fn remote_sync(&self) -> RemoteSync<'_> {
+        RemoteSync {
+            provider: self.provider.as_ref(),
+            state: &self.state,
+            pair: &self.pair.name,
+            remote_path: &self.pair.remote,
         }
-        let root = self.provider.resolve_folder(&self.pair.remote).await?;
-        // Raiz mudou de lugar na config: recomeça do zero (a base antiga não
-        // vale mais).
-        self.st(|s| {
-            s.set(KV_ROOT, &root.id)?;
-            s.set(KV_ROOT_PATH, &self.pair.remote)?;
-            s.del(KV_CURSOR)
-        })?;
-        Ok(root.id)
     }
 
-    async fn full_listing(&self, root_id: &str) -> Result<()> {
-        info!(pair = %self.pair.name, "listagem remota completa");
-        let cursor = self.provider.start_cursor(root_id).await?;
-        let items = self.provider.list_tree(root_id).await?;
-        self.st(|s| {
-            s.replace_remote(&items)?;
-            s.set(KV_CURSOR, &cursor)
-        })
+    async fn root_id(&self) -> Result<String> {
+        self.remote_sync().root_id().await
     }
 
     /// Aplica as mudanças remotas à árvore salva. Devolve se algo mudou.
     async fn refresh_remote(&self, root_id: &str) -> Result<bool> {
-        let cursor = self.st(|s| s.get(KV_CURSOR))?;
-        match cursor {
-            None => self.full_listing(root_id).await?,
-            Some(c) => {
-                let batch = self.provider.changes(root_id, &c).await?;
-                if batch.reset {
-                    self.full_listing(root_id).await?;
-                } else if batch.upserts.is_empty() && batch.removed.is_empty() {
-                    if batch.cursor != c {
-                        self.st(|s| s.set(KV_CURSOR, &batch.cursor))?;
-                    }
-                    return Ok(false);
-                } else if !batch.upserts.iter().any(|i| i.is_dir) {
-                    self.st(|s| {
-                        s.remove_remote(&batch.removed)?;
-                        s.upsert_remote(&batch.upserts)?;
-                        s.set(KV_CURSOR, &batch.cursor)
-                    })?;
-                } else {
-                    let before =
-                        RemoteTree::new(root_id.to_string(), self.st(|s| s.load_remote())?);
-                    self.st(|s| {
-                        s.remove_remote(&batch.removed)?;
-                        s.upsert_remote(&batch.upserts)
-                    })?;
-                    // Pastas que entraram na raiz vindas de fora (movidas para
-                    // dentro) chegam sem os filhos: lista a subárvore delas.
-                    let after = RemoteTree::new(root_id.to_string(), self.st(|s| s.load_remote())?);
-                    for it in batch.upserts.iter().filter(|i| i.is_dir) {
-                        if before.path_of(&it.id).is_none() && after.path_of(&it.id).is_some() {
-                            let sub = self.provider.list_tree(&it.id).await?;
-                            self.st(|s| s.upsert_remote(&sub))?;
-                        }
-                    }
-                    self.st(|s| s.set(KV_CURSOR, &batch.cursor))?;
-                }
-            }
-        }
-        Ok(true)
+        Ok(self.remote_sync().refresh(root_id).await?.any())
     }
 
     // ------------------------------------------------------------------
@@ -932,19 +913,7 @@ impl PairEngine {
         std::fs::create_dir_all(&dir)?;
         let tmp = dir.join(format!(".omarchy-drive-{}.tmp", tmp_suffix()));
         let res = async {
-            self.provider.download(&r.item, &tmp).await?;
-            let kind = self.provider.hash_kind();
-            let t = tmp.clone();
-            let got = tokio::task::spawn_blocking(move || hash_file(kind, &t)).await??;
-            if let Some(expected) = &r.item.hash
-                && *expected != got
-            {
-                bail!("hash do download não confere (esperado {expected}, obtido {got})");
-            }
-            if r.item.mtime_ms > 0 {
-                let f = std::fs::File::options().write(true).open(&tmp)?;
-                f.set_modified(UNIX_EPOCH + Duration::from_millis(r.item.mtime_ms as u64))?;
-            }
+            let got = fetch_verified(self.provider.as_ref(), &r.item, &tmp).await?;
             // Última verificação antes de substituir.
             if !self.local_unchanged(c, path)? {
                 bail!("arquivo local mudou durante o download; será reavaliado");

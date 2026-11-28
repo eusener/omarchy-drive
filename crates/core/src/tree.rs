@@ -116,7 +116,7 @@ impl RemoteTree {
     }
 }
 
-fn dedup_name(name: &str, id: &str) -> String {
+pub(crate) fn dedup_name(name: &str, id: &str) -> String {
     let short: String = id.chars().take(8).collect();
     match name.rfind('.') {
         Some(i) if i > 0 => format!("{} ({short}){}", &name[..i], &name[i..]),
