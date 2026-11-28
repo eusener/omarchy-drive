@@ -160,7 +160,7 @@ OMARCHY_DRIVE_LOG=debug cargo run -p omarchy-drive -- daemon
 | Lixeira local e remota, proteção contra exclusão em massa | ✅ |
 | Upload resumable/chunked, retry com backoff, renovação de token | ✅ |
 | Daemon systemd, inotify, notificações de desktop, widget na barra | ✅ |
-| **Teste contra as APIs reais** (só há testes com provedor em memória) | ⏳ próximo passo |
+| Validado contra as APIs reais (Google Drive e OneDrive; os testes automatizados usam provedor em memória e fixtures) | ✅ |
 | Tokens no keyring (Secret Service / gnome-keyring), com migração e fallback | ✅ |
 | Google Docs/Planilhas/Apresentações como atalhos `.gdoc`/`.gsheet`/`.gslides` | ✅ |
 | Exportação de Docs para .docx/.xlsx | ⏳ |

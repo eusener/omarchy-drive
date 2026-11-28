@@ -449,6 +449,29 @@ async fn initial_sync_merges_both_sides_and_is_idempotent() {
 }
 
 #[tokio::test]
+async fn contadores_de_transferencia_acumulam_entre_ciclos() {
+    let e = env(50);
+    write_local(&e.root, "a.txt", b"v1");
+    e.mem.remote_write("b.txt", b"v1");
+    e.settle().await;
+    let p = e.status.snapshot().pairs["t"].clone();
+    assert_eq!((p.uploaded, p.downloaded), (1, 1));
+
+    write_local(&e.root, "a.txt", b"v2 local");
+    e.mem.remote_write("b.txt", b"v2 remoto");
+    e.settle().await;
+    let p = e.status.snapshot().pairs["t"].clone();
+    assert_eq!((p.uploaded, p.downloaded), (2, 2));
+
+    // Conflito: a versão remota é baixada e a cópia local sobe.
+    write_local(&e.root, "a.txt", b"v3 local");
+    e.mem.remote_write("a.txt", b"v3 remoto");
+    e.settle().await;
+    let p = e.status.snapshot().pairs["t"].clone();
+    assert_eq!((p.uploaded, p.downloaded), (3, 3));
+}
+
+#[tokio::test]
 async fn edits_propagate_in_both_directions() {
     let e = env(50);
     write_local(&e.root, "a.txt", b"v1");

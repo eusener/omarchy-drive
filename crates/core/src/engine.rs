@@ -1068,6 +1068,8 @@ impl PairEngine {
             self.create_local_dir(&c2, path)?;
         } else {
             self.download(&c2, path).await?;
+            // A versão remota foi baixada aqui, fora de `Action::Download`.
+            self.set_status(|s| s.downloaded += 1);
         }
         if let Some(b) = c2.base.lock().unwrap().get(path).cloned() {
             c.base.lock().unwrap().insert(path.to_string(), b);
