@@ -56,6 +56,10 @@ pub struct CycleReport {
     pub failed: usize,
     pub held_deletes: usize,
     pub conflicts: Vec<RelPath>,
+    /// Nada mudou desde o último ciclo (sem mudanças remotas nem caminhos
+    /// locais sujos) e o plano anterior já estava vazio: o ciclo nem
+    /// replanejou.
+    pub idle: bool,
     /// Algo mudou que pede um novo ciclo imediato (ex.: cópia de conflito
     /// criada que ainda precisa subir).
     pub rerun: bool,
@@ -71,7 +75,24 @@ pub struct PairEngine {
     trash_dir: Option<PathBuf>,
     last_quota: Mutex<Option<std::time::Instant>>,
     cache: Mutex<LocalCache>,
+    /// Caminhos cuja última ação falhou: só são tentados de novo após o prazo.
+    failures: Mutex<HashMap<RelPath, Failure>>,
+    /// O último ciclo terminou com plano vazio. Com as entradas do
+    /// planejador (função pura) inalteradas, o próximo plano também seria.
+    settled: std::sync::atomic::AtomicBool,
 }
+
+/// Falha recente de uma ação num caminho.
+struct Failure {
+    count: u32,
+    retry_at: std::time::Instant,
+    error: String,
+}
+
+/// Espera antes de tentar de novo uma ação que falhou; dobra a cada falha
+/// seguida até `FAIL_RETRY_MAX` (ex.: arquivo bloqueado pelo provedor).
+const FAIL_RETRY_BASE: Duration = Duration::from_secs(60);
+const FAIL_RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
 
 /// Cota muda devagar: consulta no máximo a cada 10 minutos.
 const QUOTA_EVERY: Duration = Duration::from_secs(600);
@@ -95,6 +116,17 @@ fn tmp_suffix() -> String {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+/// Primeira linha, curta, de uma mensagem de erro (respostas HTTP vêm com o
+/// corpo JSON inteiro).
+fn first_line(s: &str) -> String {
+    let l = s
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([' ', '{']);
+    l.chars().take(200).collect()
 }
 
 fn now_ms() -> i64 {
@@ -146,6 +178,8 @@ impl PairEngine {
             trash_dir,
             last_quota: Mutex::new(None),
             cache: Mutex::new(LocalCache::default()),
+            failures: Mutex::new(HashMap::new()),
+            settled: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -157,6 +191,80 @@ impl PairEngine {
 
     pub fn provider(&self) -> &Arc<dyn Provider> {
         &self.provider
+    }
+
+    /// Esquece as falhas registradas: o próximo ciclo tenta tudo de novo
+    /// ("sincronizar agora").
+    pub fn retry_failed_now(&self) {
+        self.failures.lock().unwrap().clear();
+        self.settled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Alguma ação em espera já pode ser tentada de novo?
+    fn retry_due(&self) -> bool {
+        let now = std::time::Instant::now();
+        self.failures
+            .lock()
+            .unwrap()
+            .values()
+            .any(|f| f.retry_at <= now)
+    }
+
+    fn record_failure(&self, path: &str, error: String) {
+        let mut f = self.failures.lock().unwrap();
+        let e = f.entry(path.to_string()).or_insert(Failure {
+            count: 0,
+            retry_at: std::time::Instant::now(),
+            error: String::new(),
+        });
+        e.count += 1;
+        let wait = FAIL_RETRY_BASE
+            .saturating_mul(1 << (e.count - 1).min(16))
+            .min(FAIL_RETRY_MAX);
+        e.retry_at = std::time::Instant::now() + wait;
+        e.error = error;
+    }
+
+    /// Tira do plano as ações em caminhos que falharam há pouco.
+    fn hold_failed(&self, plan: &mut Plan) -> Vec<String> {
+        let f = self.failures.lock().unwrap();
+        if f.is_empty() {
+            return Vec::new();
+        }
+        let now = std::time::Instant::now();
+        let waiting = |p: &str| f.get(p).is_some_and(|x| x.retry_at > now);
+        plan.actions.retain(|a| !waiting(a.path()));
+        let mut out: Vec<String> = f
+            .iter()
+            .filter(|(_, x)| x.retry_at > now)
+            .map(|(p, x)| {
+                let min = x
+                    .retry_at
+                    .saturating_duration_since(now)
+                    .as_secs()
+                    .div_ceil(60);
+                format!("{p}: {} (nova tentativa em {min} min)", x.error)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    async fn quota_if_due(&self) -> Option<crate::provider::Quota> {
+        let due = self
+            .last_quota
+            .lock()
+            .unwrap()
+            .is_none_or(|t| t.elapsed() >= QUOTA_EVERY);
+        if !due {
+            return None;
+        }
+        let q = self.provider.quota().await.ok();
+        if q.is_some() {
+            *self.last_quota.lock().unwrap() = Some(std::time::Instant::now());
+        }
+        q
     }
 
     fn st<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
@@ -238,7 +346,8 @@ impl PairEngine {
         })
     }
 
-    async fn refresh_remote(&self, root_id: &str) -> Result<RemoteTree> {
+    /// Aplica as mudanças remotas à árvore salva. Devolve se algo mudou.
+    async fn refresh_remote(&self, root_id: &str) -> Result<bool> {
         let cursor = self.st(|s| s.get(KV_CURSOR))?;
         match cursor {
             None => self.full_listing(root_id).await?,
@@ -246,6 +355,17 @@ impl PairEngine {
                 let batch = self.provider.changes(root_id, &c).await?;
                 if batch.reset {
                     self.full_listing(root_id).await?;
+                } else if batch.upserts.is_empty() && batch.removed.is_empty() {
+                    if batch.cursor != c {
+                        self.st(|s| s.set(KV_CURSOR, &batch.cursor))?;
+                    }
+                    return Ok(false);
+                } else if !batch.upserts.iter().any(|i| i.is_dir) {
+                    self.st(|s| {
+                        s.remove_remote(&batch.removed)?;
+                        s.upsert_remote(&batch.upserts)?;
+                        s.set(KV_CURSOR, &batch.cursor)
+                    })?;
                 } else {
                     let before =
                         RemoteTree::new(root_id.to_string(), self.st(|s| s.load_remote())?);
@@ -266,10 +386,7 @@ impl PairEngine {
                 }
             }
         }
-        Ok(RemoteTree::new(
-            root_id.to_string(),
-            self.st(|s| s.load_remote())?,
-        ))
+        Ok(true)
     }
 
     // ------------------------------------------------------------------
@@ -326,13 +443,65 @@ impl PairEngine {
             );
         }
 
-        self.set_status(|s| {
-            s.state = PairState::Syncing;
-            s.last_error = None;
-        });
+        use std::sync::atomic::Ordering::Relaxed;
+        // Só volta a valer se este ciclo terminar com plano vazio.
+        let settled = self.settled.swap(false, Relaxed);
+        let show_syncing = || {
+            self.set_status(|s| {
+                s.state = PairState::Syncing;
+                s.last_error = None;
+            })
+        };
+        if !settled {
+            show_syncing();
+        }
 
         let root_id = self.root_id().await?;
-        let tree = self.refresh_remote(&root_id).await?;
+        let remote_changed = self.refresh_remote(&root_id).await?;
+
+        // Ciclo ocioso: nada mudou em nenhuma das entradas do planejador e o
+        // último plano estava vazio. Evita recarregar a árvore remota e a base
+        // e replanejar tudo a cada consulta.
+        let idle = settled
+            && !remote_changed
+            && !confirm_deletes
+            && !self.pair.full_scan_only
+            && {
+                let c = self.cache.lock().unwrap();
+                c.entries.is_some()
+                    && !c.force_full
+                    && c.dirty.is_empty()
+                    && c.last_full.is_some_and(|t| t.elapsed() < FULL_SCAN_EVERY)
+            }
+            && !self.retry_due();
+        if idle {
+            self.settled.store(true, Relaxed);
+            let quota = self.quota_if_due().await;
+            self.set_status(|s| {
+                if !matches!(s.state, PairState::Idle | PairState::NeedsConfirm) {
+                    s.state = if s.pending_deletes > 0 {
+                        PairState::NeedsConfirm
+                    } else {
+                        PairState::Idle
+                    };
+                    s.last_error = None;
+                }
+                s.last_sync = Some(chrono::Utc::now());
+                if let Some(q) = quota {
+                    s.quota_used = Some(q.used);
+                    s.quota_total = q.total;
+                }
+            });
+            return Ok(CycleReport {
+                idle: true,
+                ..Default::default()
+            });
+        }
+        if settled {
+            show_syncing();
+        }
+
+        let tree = RemoteTree::new(root_id.clone(), self.st(|s| s.load_remote())?);
         let (mut remote, dups) = tree.entries(&self.ignore);
 
         let mut base = self.st(|s| s.load_base())?;
@@ -411,7 +580,8 @@ impl PairEngine {
                 self.provider.validate_name(&format!("{prefix}/{rel}"))
             }
         });
-        let plan_warnings = std::mem::take(&mut plan.warnings);
+        let mut plan_warnings = std::mem::take(&mut plan.warnings);
+        plan_warnings.extend(self.hold_failed(&mut plan));
         self.mark_touched(&plan.actions);
         if self.pair.download_only {
             restrict_download_only(&mut plan);
@@ -436,6 +606,7 @@ impl PairEngine {
         });
 
         let total = plan.actions.len();
+        let plan_empty = total == 0;
         self.set_status(|s| s.queued = total);
         if total > 0 {
             info!(pair = %self.pair.name, actions = total, "executando plano");
@@ -478,18 +649,9 @@ impl PairEngine {
             self.run(&cycle, a, &mut report).await;
         }
 
-        let due = self
-            .last_quota
-            .lock()
-            .unwrap()
-            .is_none_or(|t| t.elapsed() >= QUOTA_EVERY);
-        let quota = if due {
-            self.provider.quota().await.ok()
-        } else {
-            None
-        };
-        if quota.is_some() {
-            *self.last_quota.lock().unwrap() = Some(std::time::Instant::now());
+        let quota = self.quota_if_due().await;
+        if plan_empty {
+            self.settled.store(true, Relaxed);
         }
         let held = report.held_deletes;
         let conflicts = report.conflicts.clone();
@@ -529,6 +691,7 @@ impl PairEngine {
     fn account(&self, a: &Action, r: Result<()>, report: &mut CycleReport) {
         match r {
             Ok(()) => {
+                self.failures.lock().unwrap().remove(a.path());
                 report.executed += 1;
                 match a {
                     Action::Conflict { path } => {
@@ -544,6 +707,7 @@ impl PairEngine {
                 report.failed += 1;
                 let msg = format!("{}: {e:#}", a.path());
                 warn!(pair = %self.pair.name, "{msg}");
+                self.record_failure(a.path(), first_line(&format!("{e:#}")));
                 self.set_status(|s| s.last_error = Some(msg));
             }
         }

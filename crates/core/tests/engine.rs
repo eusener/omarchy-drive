@@ -36,6 +36,11 @@ struct MemProvider {
     strict_names: std::sync::atomic::AtomicBool,
     /// Listagens completas feitas.
     listings: AtomicUsize,
+    /// Downloads de itens com este nome falham (ex.: arquivo bloqueado pelo
+    /// provedor, como o `cannotDownloadAbusiveFile` do Drive).
+    refuse_download: Mutex<Option<String>>,
+    /// Tentativas de download, inclusive as recusadas.
+    download_attempts: AtomicUsize,
 }
 
 impl MemProvider {
@@ -240,6 +245,10 @@ impl Provider for MemProvider {
             // Como o provedor do Google: atalho gerado localmente, sem rede.
             std::fs::write(dest, shortcut::content(&item.id, &item.name))?;
             return Ok(());
+        }
+        self.download_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.refuse_download.lock().unwrap().as_deref() == Some(item.name.as_str()) {
+            bail!("HTTP 403 Forbidden: {{\n  \"reason\": \"cannotDownloadAbusiveFile\"\n}}");
         }
         self.downloads.fetch_add(1, Ordering::SeqCst);
         let data = self.inner.lock().unwrap().items[&item.id].1.clone();
@@ -782,5 +791,84 @@ async fn nome_recusado_pelo_provedor_vira_aviso() {
     .unwrap();
     e.settle().await;
     assert!(e.mem.remote_read("relatório final.txt").is_some());
+    assert!(e.status.snapshot().pairs["t"].warnings.is_empty());
+}
+
+#[tokio::test]
+async fn ciclo_sem_mudancas_nao_replaneja() {
+    use omarchy_drive_core::engine::ScanScope;
+    let nada = || ScanScope::Paths(Default::default());
+    let e = env(50);
+    write_local(&e.root, "a.txt", b"A");
+    e.settle().await;
+
+    let r = e.engine.sync_scoped(false, nada()).await.unwrap();
+    assert!(r.idle, "{r:?}");
+    assert_eq!(e.status.snapshot().pairs["t"].state, PairState::Idle);
+
+    // Mudança remota tira do ócio; depois do download o ciclo seguinte
+    // ainda confere o caminho baixado e só então volta a ficar ocioso.
+    e.mem.remote_write("b.txt", b"B");
+    let r = e.engine.sync_scoped(false, nada()).await.unwrap();
+    assert!(!r.idle);
+    assert_eq!(read_local(&e.root, "b.txt").unwrap(), b"B");
+    let r = e.engine.sync_scoped(false, nada()).await.unwrap();
+    assert!(!r.idle && r.executed == 0, "{r:?}");
+    assert!(e.engine.sync_scoped(false, nada()).await.unwrap().idle);
+
+    // Caminho local sujo (evento do inotify) também.
+    write_local(&e.root, "c.txt", b"C");
+    let r = e
+        .engine
+        .sync_scoped(false, ScanScope::Paths(["c.txt".to_string()].into()))
+        .await
+        .unwrap();
+    assert!(!r.idle);
+    assert_eq!(e.mem.remote_read("c.txt").unwrap(), b"C");
+
+    // Varredura completa pedida nunca é ociosa.
+    e.engine.sync_scoped(false, nada()).await.unwrap();
+    assert!(!e.engine.sync_once(false).await.unwrap().idle);
+}
+
+#[tokio::test]
+async fn acao_que_falha_espera_antes_de_tentar_de_novo() {
+    use omarchy_drive_core::engine::ScanScope;
+    let nada = || ScanScope::Paths(Default::default());
+    let e = env(50);
+    *e.mem.refuse_download.lock().unwrap() = Some("virus.exe".into());
+    e.mem.remote_write("virus.exe", b"MZ");
+    e.mem.remote_write("ok.txt", b"OK");
+
+    let r = e.engine.sync_once(false).await.unwrap();
+    assert_eq!(r.failed, 1);
+    assert_eq!(read_local(&e.root, "ok.txt").unwrap(), b"OK");
+    assert_eq!(e.mem.download_attempts.load(Ordering::SeqCst), 2);
+
+    // Ciclos seguintes não insistem no arquivo recusado e logo ficam ociosos.
+    for _ in 0..3 {
+        let r = e.engine.sync_scoped(false, nada()).await.unwrap();
+        assert_eq!(r.failed, 0, "{r:?}");
+    }
+    assert!(e.engine.sync_scoped(false, nada()).await.unwrap().idle);
+    assert_eq!(e.mem.download_attempts.load(Ordering::SeqCst), 2);
+    let st = e.status.snapshot().pairs["t"].clone();
+    assert!(
+        st.warnings
+            .iter()
+            .any(|w| w.starts_with("virus.exe: HTTP 403")
+                && w.contains("nova tentativa em")
+                && !w.contains('\n')),
+        "{:?}",
+        st.warnings
+    );
+    assert!(read_local(&e.root, "virus.exe").is_none());
+
+    // "Sincronizar agora" tenta de novo na hora; liberado, o arquivo baixa.
+    *e.mem.refuse_download.lock().unwrap() = None;
+    e.engine.retry_failed_now();
+    let r = e.engine.sync_once(false).await.unwrap();
+    assert_eq!(r.failed, 0, "{r:?}");
+    assert_eq!(read_local(&e.root, "virus.exe").unwrap(), b"MZ");
     assert!(e.status.snapshot().pairs["t"].warnings.is_empty());
 }

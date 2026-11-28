@@ -40,7 +40,7 @@ pub struct AccountStatus {
     pub auth: AuthState,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PairStatus {
     pub account: String,
     pub provider: String,
@@ -116,10 +116,17 @@ impl StatusHub {
         }
     }
 
+    /// Altera o status de um par. Sem mudança efetiva, não regrava o arquivo
+    /// (cada gravação acorda o widget da barra).
     pub fn update(&self, pair: &str, f: impl FnOnce(&mut PairStatus)) {
         let snapshot = {
             let mut d = self.doc.lock().unwrap();
-            f(d.pairs.entry(pair.to_string()).or_default());
+            let p = d.pairs.entry(pair.to_string()).or_default();
+            let before = p.clone();
+            f(p);
+            if *p == before && d.updated_at.is_some() {
+                return;
+            }
             d.updated_at = Some(Utc::now());
             d.recompute();
             d.clone()
