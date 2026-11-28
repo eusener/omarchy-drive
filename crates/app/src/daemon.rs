@@ -399,6 +399,9 @@ async fn pair_loop(
             }
         };
         let res = engine.sync_scoped(confirm, scope).await;
+        if !matches!(&res, Ok(r) if r.idle) {
+            trim_heap();
+        }
         last_mono = std::time::Instant::now();
         last_wall = std::time::SystemTime::now();
         confirm = false;
@@ -520,6 +523,17 @@ async fn pair_loop(
                 None => return,
             },
         }
+    }
+}
+
+/// Devolve ao sistema a memória livre do alocador. Um ciclo que replaneja
+/// aloca e solta dezenas de MB por thread; sem isso a glibc segura tudo e o
+/// daemon ocioso fica com centenas de MB, empurrando o compositor para o swap.
+fn trim_heap() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: malloc_trim só reorganiza o heap da glibc; sem pré-condições.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 

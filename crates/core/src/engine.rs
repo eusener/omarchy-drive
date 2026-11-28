@@ -502,11 +502,10 @@ impl PairEngine {
         }
 
         let tree = RemoteTree::new(root_id.clone(), self.st(|s| s.load_remote())?);
-        let (mut remote, dups) = tree.entries(&self.ignore);
+        let (mut remote, dups) = tree.into_entries(&self.ignore);
 
-        let mut base = self.st(|s| s.load_base())?;
+        let base = self.st(|s| s.load_base())?;
         let ignore = self.ignore.clone();
-        let base_for_scan = base.clone();
         let kind = self.provider.hash_kind();
         let root = local_root.clone();
         let (prev, dirty) = {
@@ -515,7 +514,13 @@ impl PairEngine {
             let full = self.pair.full_scan_only || c.force_full || due;
             c.force_full = false;
             let dirty = std::mem::take(&mut c.dirty);
-            (if full { None } else { c.entries.clone() }, dirty)
+            // Tirado do cache (não copiado); a varredura devolve o novo estado.
+            // Se o ciclo abortar antes, a próxima varredura é completa.
+            let prev = if full { None } else { c.entries.take() };
+            if prev.is_some() {
+                c.force_full = true;
+            }
+            (prev, dirty)
         };
         let full = prev.is_none();
         if full {
@@ -524,15 +529,17 @@ impl PairEngine {
             info!(pair = %self.pair.name, scope = "paths", n = dirty.len(), "varredura local");
         }
         let dirty_for_scan = dirty.clone();
-        let scanned = tokio::task::spawn_blocking(move || match prev {
-            None => scan::scan(&root, &ignore, &base_for_scan, kind),
-            Some(prev) if dirty_for_scan.is_empty() => scan::ScanResult {
-                entries: prev,
-                ..Default::default()
-            },
-            Some(prev) => {
-                scan::scan_paths(&root, &ignore, &base_for_scan, kind, &prev, &dirty_for_scan)
-            }
+        // A base vai para a thread da varredura e volta (sem cópia).
+        let (scanned, mut base) = tokio::task::spawn_blocking(move || {
+            let r = match prev {
+                None => scan::scan(&root, &ignore, &base, kind),
+                Some(prev) if dirty_for_scan.is_empty() => scan::ScanResult {
+                    entries: prev,
+                    ..Default::default()
+                },
+                Some(prev) => scan::scan_paths(&root, &ignore, &base, kind, prev, &dirty_for_scan),
+            };
+            (r, base)
         })
         .await?;
         if scanned.skipped.iter().any(|p| p.is_empty()) {
@@ -549,6 +556,7 @@ impl PairEngine {
         {
             let mut c = self.cache.lock().unwrap();
             c.entries = Some(scanned.entries.clone());
+            c.force_full = false;
             if full {
                 c.last_full = Some(std::time::Instant::now());
             }
@@ -567,13 +575,15 @@ impl PairEngine {
             remote.retain(|p, _| !skip(p));
         }
 
+        // O planejador consome a base; o executor relê do estado só se houver
+        // o que fazer (o caso comum é plano vazio).
         let snap = Snapshot {
-            base: base.clone(),
+            base,
             local,
             remote,
         };
         let prefix = self.pair.remote.trim_matches('/');
-        let mut plan = planner::plan_checked(&snap, |rel| {
+        let mut plan = planner::plan_checked(snap, |rel| {
             if prefix.is_empty() {
                 self.provider.validate_name(rel)
             } else {
@@ -596,6 +606,11 @@ impl PairEngine {
             report.held_deletes = deletes;
         }
 
+        let base = if plan.actions.is_empty() {
+            HashMap::new()
+        } else {
+            self.st(|s| s.load_base())?
+        };
         let local = std::mem::take(&mut plan.local);
         let remote = std::mem::take(&mut plan.remote);
         let cycle = Arc::new(Cycle {

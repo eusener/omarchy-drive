@@ -141,13 +141,16 @@ pub fn scan_paths(
     ignore: &Ignore,
     base: &HashMap<RelPath, BaseEntry>,
     kind: HashKind,
-    prev: &HashMap<RelPath, LocalEntry>,
+    prev: HashMap<RelPath, LocalEntry>,
     dirty: &HashSet<RelPath>,
 ) -> ScanResult {
     let mut out = ScanResult {
-        entries: prev.clone(),
+        entries: prev,
         ..Default::default()
     };
+    // Entradas tiradas do estado anterior: restauradas se o caminho não puder
+    // ser lido (só as subárvores sujas, em vez de copiar o mapa inteiro).
+    let mut removed: HashMap<RelPath, LocalEntry> = HashMap::new();
     let now = SystemTime::now();
 
     // Um caminho sob outro caminho sujo já é coberto pela subárvore dele.
@@ -164,13 +167,13 @@ pub fn scan_paths(
         if ignore.is_ignored(p) {
             continue;
         }
-        forget_subtree(&mut out.entries, p);
+        forget_subtree(&mut out.entries, p, &mut removed);
         let skipped_before = out.skipped.len();
         let abs = root.join(p);
         match abs.symlink_metadata() {
             Ok(_) => visit(&abs, p.clone(), ignore, base, kind, now, &mut out),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                confirm_missing(root, p, &mut out);
+                confirm_missing(root, p, &mut out, &mut removed);
             }
             Err(e) => {
                 out.errors.push(format!("{p}: {e}"));
@@ -180,7 +183,7 @@ pub fn scan_paths(
         // Estado desconhecido: mantém o que se sabia antes (o motor tira o
         // caminho do plano, e a próxima varredura o relê).
         for sk in &out.skipped[skipped_before..] {
-            for (k, v) in prev {
+            for (k, v) in &removed {
                 if (k == sk || crate::model::is_under(k, sk)) && !out.entries.contains_key(k) {
                     out.entries.insert(k.clone(), v.clone());
                 }
@@ -198,14 +201,23 @@ pub fn scan_paths(
     out
 }
 
-fn forget_subtree(entries: &mut HashMap<RelPath, LocalEntry>, p: &str) {
-    entries.retain(|k, _| k != p && !crate::model::is_under(k, p));
+fn forget_subtree(
+    entries: &mut HashMap<RelPath, LocalEntry>,
+    p: &str,
+    removed: &mut HashMap<RelPath, LocalEntry>,
+) {
+    removed.extend(entries.extract_if(|k, _| k == p || crate::model::is_under(k, p)));
 }
 
 /// `p` não existe. Sobe até o ancestral que existe: os ancestrais ausentes
 /// também saem do resultado; se o ancestral existente não puder ser lido, a
 /// ausência não está confirmada e a subárvore fica fora do ciclo.
-fn confirm_missing(root: &Path, p: &str, out: &mut ScanResult) {
+fn confirm_missing(
+    root: &Path,
+    p: &str,
+    out: &mut ScanResult,
+    removed: &mut HashMap<RelPath, LocalEntry>,
+) {
     let mut cur = p;
     while let Some(parent) = crate::model::parent_of(cur) {
         match root.join(parent).symlink_metadata() {
@@ -216,7 +228,7 @@ fn confirm_missing(root: &Path, p: &str, out: &mut ScanResult) {
                 return;
             }
             Ok(_) | Err(_) => {
-                forget_subtree(&mut out.entries, parent);
+                forget_subtree(&mut out.entries, parent, removed);
                 cur = parent;
             }
         }
@@ -292,7 +304,7 @@ mod tests {
         d: &HashSet<RelPath>,
     ) {
         let full = scan(root, &ign(), base, HashKind::Md5);
-        let part = scan_paths(root, &ign(), base, HashKind::Md5, &prev.entries, d);
+        let part = scan_paths(root, &ign(), base, HashKind::Md5, prev.entries.clone(), d);
         let mut a: Vec<_> = full.entries.values().map(|e| format!("{e:?}")).collect();
         let mut b: Vec<_> = part.entries.values().map(|e| format!("{e:?}")).collect();
         a.sort();
@@ -314,7 +326,7 @@ mod tests {
         std::fs::remove_file(root.join("P/b.txt")).unwrap();
         let d = dirty(&["P/novo.txt", "a.txt", "P/b.txt"]);
         assert_same(root, &base, &prev, &d);
-        let part = scan_paths(root, &ign(), &base, HashKind::Md5, &prev.entries, &d);
+        let part = scan_paths(root, &ign(), &base, HashKind::Md5, prev.entries.clone(), &d);
         assert!(part.entries.contains_key("P/novo.txt"));
         assert!(!part.entries.contains_key("P/b.txt"));
         assert!(part.entries["a.txt"].hash.is_some());
@@ -334,7 +346,7 @@ mod tests {
             &ign(),
             &base,
             HashKind::Md5,
-            &prev.entries,
+            prev.entries.clone(),
             &dirty(&["doc.md"]),
         );
         assert!(part.entries.contains_key("doc.md"));
@@ -357,7 +369,7 @@ mod tests {
             &ign(),
             &base,
             HashKind::Md5,
-            &prev.entries,
+            prev.entries.clone(),
             &dirty(&["Proj"]),
         );
         assert!(part.entries.contains_key("Proj/src/main.rs"));
@@ -380,7 +392,7 @@ mod tests {
             &ign(),
             &base,
             HashKind::Md5,
-            &prev.entries,
+            prev.entries.clone(),
             &dirty(&["A/B/c.txt"]),
         );
         assert!(
@@ -405,7 +417,7 @@ mod tests {
             &ign(),
             &base,
             HashKind::Md5,
-            &prev.entries,
+            prev.entries.clone(),
             &dirty(&["S/a.txt"]),
         );
         std::fs::set_permissions(root.join("S"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -502,7 +514,7 @@ mod tests {
                     }
                 }
                 assert_same(root, &base, &prev, &d);
-                prev = scan_paths(root, &ign(), &base, HashKind::Md5, &prev.entries, &d);
+                prev = scan_paths(root, &ign(), &base, HashKind::Md5, prev.entries.clone(), &d);
             }
         }
     }
@@ -567,7 +579,14 @@ mod bench {
         let mut dirty = HashSet::new();
         dirty.insert("pasta123/sub/arquivo045.txt".to_string());
         let t = Instant::now();
-        let part = scan_paths(root, &ign, &base, HashKind::Md5, &full.entries, &dirty);
+        let part = scan_paths(
+            root,
+            &ign,
+            &base,
+            HashKind::Md5,
+            full.entries.clone(),
+            &dirty,
+        );
         let part_t = t.elapsed();
 
         let t = Instant::now();
@@ -576,7 +595,7 @@ mod bench {
             &ign,
             &base,
             HashKind::Md5,
-            &full.entries,
+            full.entries.clone(),
             &HashSet::new(),
         );
         let idle_t = t.elapsed();

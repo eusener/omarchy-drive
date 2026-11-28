@@ -11,6 +11,14 @@ Restart=on-failure
 RestartSec=10
 Nice=10
 IOSchedulingClass=idle
+# Nice só vale dentro do mesmo cgroup; contra o compositor (session.slice)
+# o que conta é o peso do cgroup. "idle" = só usa CPU que sobrar.
+CPUWeight=idle
+# Acima disso o kernel recupera memória do próprio daemon (que fica mais
+# lento) em vez de empurrar o compositor e a barra para o swap.
+MemoryHigh=300M
+# Menos arenas da glibc: menos memória retida entre ciclos.
+Environment=MALLOC_ARENA_MAX=2
 Environment=OMARCHY_DRIVE_LOG=info
 
 [Install]

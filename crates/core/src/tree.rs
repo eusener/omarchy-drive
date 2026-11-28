@@ -40,13 +40,43 @@ impl RemoteTree {
     /// mesma pasta (possíveis no Google Drive) são desambiguados com o id e
     /// reportados em `dups`.
     pub fn entries(&self, ignore: &Ignore) -> (HashMap<RelPath, RemoteEntry>, Vec<RelPath>) {
+        let (paths, dups) = self.resolve(ignore);
+        let out = paths
+            .into_iter()
+            .map(|(id, path)| {
+                let item = self.items[&id].clone();
+                (path.clone(), RemoteEntry { path, item })
+            })
+            .collect();
+        (out, dups)
+    }
+
+    /// Como [`entries`](Self::entries), consumindo a árvore: os itens são
+    /// movidos em vez de copiados (dezenas de MB a menos em drives grandes).
+    pub fn into_entries(
+        mut self,
+        ignore: &Ignore,
+    ) -> (HashMap<RelPath, RemoteEntry>, Vec<RelPath>) {
+        let (paths, dups) = self.resolve(ignore);
+        let out = paths
+            .into_iter()
+            .filter_map(|(id, path)| {
+                let item = self.items.remove(&id)?;
+                Some((path.clone(), RemoteEntry { path, item }))
+            })
+            .collect();
+        (out, dups)
+    }
+
+    /// Caminho de cada item sob a raiz (id → caminho) e os nomes duplicados.
+    fn resolve(&self, ignore: &Ignore) -> (Vec<(String, RelPath)>, Vec<RelPath>) {
         let mut children: HashMap<&str, Vec<&RemoteItem>> = HashMap::new();
         for i in self.items.values() {
             if let Some(p) = i.parent_id.as_deref() {
                 children.entry(p).or_default().push(i);
             }
         }
-        let mut out = HashMap::new();
+        let mut out = Vec::new();
         let mut dups = Vec::new();
         let mut stack: Vec<(String, RelPath)> = vec![(self.root_id.clone(), String::new())];
         while let Some((id, rel)) = stack.pop() {
@@ -79,13 +109,7 @@ impl RemoteTree {
                 if k.is_dir {
                     stack.push((k.id.clone(), path.clone()));
                 }
-                out.insert(
-                    path.clone(),
-                    RemoteEntry {
-                        path,
-                        item: (*k).clone(),
-                    },
-                );
+                out.push((k.id.clone(), path));
             }
         }
         (out, dups)
