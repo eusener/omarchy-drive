@@ -827,40 +827,46 @@ async fn pair_loop(
         } else {
             poll_wait(&settings, idle_streak)
         };
+        // Espera a próxima passada. Os comandos são atendidos também enquanto
+        // o disco "assenta" (ainda entre passadas): versões e links respondem
+        // sem esperar o envio, e a edição em andamento conta como pendente.
         let until = tokio::time::Instant::now() + wait;
+        let mut settling: Option<(tokio::time::Instant, tokio::time::Instant)> = None;
         loop {
+            let quiet = settling.map(|(_, q)| q);
             tokio::select! {
-                _ = tokio::time::sleep_until(until) => {}
+                _ = tokio::time::sleep_until(until), if settling.is_none() => break,
+                // 2,5 s sem eventos (máx. 30 s desde o primeiro).
+                _ = tokio::time::sleep_until(quiet.unwrap_or(until)), if settling.is_some() => break,
                 Some(()) = ev_rx.recv() => {
-                    // Espera o disco "assentar": 2,5 s sem eventos (máx. 30 s).
-                    let start = tokio::time::Instant::now();
-                    loop {
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(2500)) => break,
-                            Some(()) = ev_rx.recv() => {
-                                if start.elapsed() > Duration::from_secs(30) { break; }
-                            }
-                        }
+                    let now = tokio::time::Instant::now();
+                    let start = settling.map_or(now, |(s, _)| s);
+                    if now.duration_since(start) > Duration::from_secs(30) {
+                        break;
                     }
+                    settling = Some((start, now + Duration::from_millis(2500)));
                 }
                 cmd = rx.recv() => match cmd {
                     Some(PairCmd::SyncNow) => {
                         force_full = true;
                         engine.retry_failed_now();
+                        break;
                     }
-                    Some(PairCmd::ConfirmDeletes) => confirm = true,
-                    Some(PairCmd::UndoDeletes) => {}
+                    Some(PairCmd::ConfirmDeletes) => {
+                        confirm = true;
+                        break;
+                    }
+                    Some(PairCmd::UndoDeletes) => break,
                     // Entre passadas, nunca no meio de uma. Só a restauração
                     // antecipa a próxima passada (para baixar a versão).
                     Some(PairCmd::File(c)) => {
-                        if !c.run(engine.provider().as_ref(), &engine.pair).await {
-                            continue;
+                        if c.run(engine.provider().as_ref(), &engine.pair).await {
+                            break;
                         }
                     }
                     Some(PairCmd::Stop) | None => return,
                 },
             }
-            break;
         }
     }
 }
@@ -1163,6 +1169,47 @@ mod file_op_tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(std::fs::read(&a).unwrap(), b"v1 original");
+        let _ = tx.send(PairCmd::Stop).await;
+        task.await.unwrap();
+    }
+
+    /// Arquivo em escrita: o pedido é atendido enquanto o disco "assenta"
+    /// (sem esperar a passada que enviaria a edição) e recusado como pendente.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn edicao_em_andamento_recusa_sem_esperar_o_envio() {
+        let e = env();
+        let (tx, task) = e.spawn();
+        let a = e.pair.local.join("a.txt");
+        for _ in 0..50 {
+            if a.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let writer = {
+            let a = a.clone();
+            std::thread::spawn(move || {
+                for i in 0..15 {
+                    std::fs::write(&a, format!("editando {i}")).unwrap();
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let t0 = tokio::time::Instant::now();
+        let (cmd, rx) = e.cmd(restore("1"), Duration::from_secs(30));
+        tx.send(cmd).await.unwrap();
+        let r = rx.await.unwrap();
+        assert!(
+            r.as_ref().is_err_and(|m| m.contains("edição local")),
+            "{r:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "esperou o disco assentar"
+        );
+        writer.join().unwrap();
         let _ = tx.send(PairCmd::Stop).await;
         task.await.unwrap();
     }
