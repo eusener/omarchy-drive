@@ -39,7 +39,12 @@ function parse(text) {
       conflicts: Array.isArray(p.conflicts) ? Math.min(p.conflicts.length, 9999) : 0,
       pendingDeletes: num(p.pending_deletes),
       quotaUsed: num(p.quota_used),
-      quotaTotal: num(p.quota_total)
+      quotaTotal: num(p.quota_total),
+      // Pares sob demanda (campos opcionais; ausentes no espelho).
+      onDemand: p.mode === "on-demand",
+      cacheUsed: num(p.cache_used),
+      cacheLimit: num(p.cache_limit),
+      pendingUploads: num(p.pending_uploads)
     })
   }
   // Contas: só existem a partir do status.json versão 2.
@@ -91,6 +96,26 @@ function glyph(overall, running) {
   case "needs_confirm": return "\u{F0028}"  // alert-circle
   default: return "\u{F0160}"               // cloud-check
   }
+}
+
+// Par padrão de uma conta sem pares: Google em espelho (~/GoogleDrive),
+// OneDrive sob demanda (~/OneDrive). Nome e pasta ganham o nome da conta se
+// já estiverem em uso por outro par.
+function defaultPair(acc, pairs) {
+  var gd = acc.provider === "gdrive"
+  var name = gd ? "drive" : "onedrive"
+  var dir = gd ? "GoogleDrive" : "OneDrive"
+  var nameUsed = false, dirUsed = false
+  for (var i = 0; i < pairs.length; i++) {
+    if (pairs[i].name === name) nameUsed = true
+    var l = pairs[i].local
+    if (l === "~/" + dir || l.slice(-(dir.length + 1)) === "/" + dir) dirUsed = true
+  }
+  if (nameUsed) name = name + "-" + acc.name
+  if (dirUsed) dir = dir + "-" + acc.name
+  var args = ["pair", "add", name, "--account", acc.name, "--local", "~/" + dir]
+  if (!gd) args.push("--on-demand")
+  return { args: args, local: "~/" + dir, onDemand: !gd }
 }
 
 function humanBytes(bytes, formatNumber) {

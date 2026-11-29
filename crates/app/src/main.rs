@@ -2,6 +2,7 @@ mod auth_flow;
 mod cli;
 mod daemon;
 mod ipc;
+mod ondemand;
 mod providers;
 
 use anyhow::Result;

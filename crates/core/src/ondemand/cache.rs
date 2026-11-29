@@ -202,12 +202,7 @@ impl ContentCache {
 
     /// Arquivos protegidos do despejo por estarem fixados (direta ou por pasta).
     pub fn pinned_files(&self, view: &View) -> Result<HashSet<u64>> {
-        let pins = self.st(|s| s.pinned())?;
-        Ok(pins
-            .into_iter()
-            .flat_map(|p| view.files_under(p))
-            .filter(|i| view.get(*i).is_some_and(|n| !n.native))
-            .collect())
+        self.st(|s| pinned_files(s, view))
     }
 
     /// Fixa ou desafixa um arquivo ou pasta. Fixar não baixa nada aqui: quem
@@ -262,4 +257,35 @@ impl ContentCache {
     pub fn used(&self) -> Result<u64> {
         self.st(|s| s.cache_used())
     }
+}
+
+/// Arquivos fixados, direta ou por pasta.
+pub fn pinned_files(st: &State, view: &View) -> Result<HashSet<u64>> {
+    Ok(st
+        .pinned()?
+        .into_iter()
+        .flat_map(|p| view.files_under(p))
+        .filter(|i| view.get(*i).is_some_and(|n| !n.native))
+        .collect())
+}
+
+/// `cache --clear`: remove do cache tudo o que pode ser baixado de novo
+/// (nunca edições pendentes nem itens em `protected`). Devolve itens e bytes.
+pub fn clear_clean(st: &State, dir: &Path, protected: &HashSet<u64>) -> Result<(usize, u64)> {
+    let mut n = 0;
+    let mut bytes = 0;
+    for e in st.cache_all_by_access()? {
+        if e.dirty || protected.contains(&e.ino) {
+            continue;
+        }
+        match std::fs::remove_file(dir.join(e.ino.to_string())) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        st.cache_remove(e.ino)?;
+        n += 1;
+        bytes += e.size;
+    }
+    Ok((n, bytes))
 }

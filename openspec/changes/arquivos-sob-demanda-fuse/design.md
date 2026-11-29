@@ -154,8 +154,9 @@ nada. Arquivos em cache continuam legíveis para esses processos.
 
 ### 12. Status sem trocar a versão
 
-`PairStatus` ganha `mode`, `cache_used`, `cache_limit`, `pending_uploads` e `held_deletes`,
-todos com `#[serde(default)]` e omitidos quando vazios no modo espelho. A `version` continua 2,
+`PairStatus` ganha `mode`, `cache_used`, `cache_limit` e `pending_uploads`, todos com
+`#[serde(default)]` e omitidos quando vazios no modo espelho. As exclusões retidas usam o
+`pending_deletes` que já existe (mesma semântica do modo espelho, que o widget já mostra). A `version` continua 2,
 porque os campos são aditivos e `Model.js` já trata campos desconhecidos como ausentes. O
 widget mostra "sob demanda · 3,2 de 10 GB · 2 envios".
 

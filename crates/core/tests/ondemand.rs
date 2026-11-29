@@ -625,3 +625,111 @@ async fn arquivo_movido_para_pasta_nova_espera_a_pasta() {
     assert_eq!(e.mem.remote_read("Nova/n.txt").unwrap(), b"x");
     let _ = pasta;
 }
+
+#[tokio::test]
+async fn rm_r_de_muitos_arquivos_um_a_um_fica_retido() {
+    let e = env();
+    pasta_com(&e, 60).await;
+    let v = e.mount_view();
+    let p = v.resolve("P").unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let mut held = 0;
+    for i in 0..60 {
+        let ino = v.resolve(&format!("P/f{i}.txt")).unwrap();
+        held = journal::push_delete(
+            &e.state.lock().unwrap(),
+            ino,
+            p,
+            &format!("f{i}.txt"),
+            1,
+            now,
+            50,
+        )
+        .unwrap();
+    }
+    held = held
+        .max(journal::push_delete(&e.state.lock().unwrap(), p, ROOT_INO, "P", 1, now, 50).unwrap());
+    assert_eq!(held, 61);
+    assert_eq!(e.writeback(4).run_round().await.unwrap().done, 0);
+    assert_eq!(e.mem.trashed.load(Ordering::SeqCst), 0);
+}
+
+/// Regressão: o worker rodando no meio de um `rm -r` lento executava as
+/// primeiras exclusões, que saíam da conta, e a proteção nunca disparava.
+#[tokio::test]
+async fn worker_no_meio_do_rm_r_nao_escapa_da_protecao() {
+    let e = env();
+    pasta_com(&e, 60).await;
+    let v = e.mount_view();
+    let p = v.resolve("P").unwrap();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    };
+    let wb = e.writeback(4);
+    let mut held = 0;
+    for i in 0..60 {
+        let ino = v.resolve(&format!("P/f{i}.txt")).unwrap();
+        held = journal::push_delete(
+            &e.state.lock().unwrap(),
+            ino,
+            p,
+            &format!("f{i}.txt"),
+            1,
+            now(),
+            50,
+        )
+        .unwrap();
+        if i == 29 {
+            // Rodada do worker no meio; "sincronizar agora" também não pode
+            // adiantar exclusões recentes.
+            e.state.lock().unwrap().ops_expedite().unwrap();
+            assert_eq!(wb.run_round().await.unwrap().done, 0);
+        }
+    }
+    assert_eq!(held, 60);
+    assert_eq!(wb.run_round().await.unwrap().done, 0);
+    assert_eq!(e.mem.trashed.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn download_ao_abrir_avisa_inicio_e_fim_uma_vez() {
+    use omarchy_drive_core::ondemand::pair::{OnDemandPair, Transfer};
+    let e = env();
+    e.mem.remote_write("Docs/grande.bin", &vec![1u8; 1000]);
+    e.refresh().await;
+    let od = OnDemandPair::new(
+        "t".into(),
+        e.mem.clone(),
+        e.state.clone(),
+        e.cache.clone(),
+        "root".into(),
+        false,
+        50,
+        1 << 30,
+    )
+    .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    *od.on_transfer.lock().unwrap() = Some(Box::new(move |t| s2.lock().unwrap().push(t)));
+    let ino = od.view().resolve("Docs/grande.bin").unwrap();
+    od.open_read(ino, true).await.unwrap();
+    od.open_read(ino, true).await.unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            Transfer::Started {
+                path: "Docs/grande.bin".into(),
+                size: 1000
+            },
+            Transfer::Finished {
+                path: "Docs/grande.bin".into()
+            },
+        ]
+    );
+}

@@ -43,5 +43,11 @@
   "confirmDisconnectPairs": "Disconnect %1 and stop syncing: %2? Local files are kept.",
   "confirm": "Confirm",
   "cancel": "Cancel",
-  "defaultPair": "Sync My Drive to %1"
+  "defaultPair": "Sync My Drive to %1",
+  "defaultPairOnDemand": "Show OneDrive in %1 (on demand)",
+  "onDemandCache": "On demand · %1 of %2 cached",
+  "pendingUploads": {
+    "one": "%1 change waiting to upload",
+    "other": "%1 changes waiting to upload"
+  }
 }

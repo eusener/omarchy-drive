@@ -36,11 +36,11 @@
 
 ## 6. Daemon, CLI e status
 
-- [ ] 6.1 Criar no daemon o laço do par sob demanda (montar, cursor remoto, invalidação no kernel, fixados, worker) e desmontar ao pausar ou encerrar, com `fusermount3 -uz` para montagem órfã; verificar matando o daemon com `kill -9`, reiniciando e conferindo que a pasta volta a montar sozinha
-- [ ] 6.2 Adicionar os comandos `pin`, `unpin`, `cache [--clear]` e `confirm --undo`, e fazer `pair remove` recusar par com diário pendente sem `--force`; verificar cada comando contra um par de teste e documentar no README
-- [ ] 6.3 Adicionar `mode`, `cache_used`, `cache_limit`, `pending_uploads` e `held_deletes` ao `PairStatus` como campos opcionais, mantendo a `version` 2; verificar com teste de `status.rs` que um par espelho serializa igual a antes e com um `status.json` de exemplo lido pelo `Model.js`
+- [x] 6.1 Criar no daemon o laço do par sob demanda (montar, cursor remoto, invalidação no kernel, fixados, worker) e desmontar ao pausar ou encerrar, com `fusermount3 -uz` para montagem órfã; verificar matando o daemon com `kill -9`, reiniciando e conferindo que a pasta volta a montar sozinha
+- [x] 6.2 Adicionar os comandos `pin`, `unpin`, `cache [--clear]` e `confirm --undo`, e fazer `pair remove` recusar par com diário pendente sem `--force`; verificar cada comando contra um par de teste e documentar no README
+- [x] 6.3 Adicionar `mode`, `cache_used`, `cache_limit` e `pending_uploads` ao `PairStatus` como campos opcionais (exclusões retidas no `pending_deletes` existente), mantendo a `version` 2; verificar com teste de `status.rs` que um par espelho serializa igual a antes e com um `status.json` de exemplo lido pelo `Model.js`
 - [ ] 6.4 Mostrar no widget o modo, o uso do cache e os envios pendentes, com strings em `i18n/en.json` e `i18n/pt-BR.json`; verificar com `qmllint` e o painel com um par sob demanda nos dois idiomas
-- [ ] 6.5 Notificação de desktop para downloads acima de 50 MB e progresso no status; verificar abrindo um arquivo de 100 MB fora do cache
+- [x] 6.5 Notificação de desktop para downloads acima de 50 MB e progresso no status; verificar abrindo um arquivo de 100 MB fora do cache
 
 ## 7. Validação real
 

@@ -43,5 +43,11 @@
   "confirmDisconnectPairs": "Desconectar %1 e parar de sincronizar: %2? Os arquivos locais são mantidos.",
   "confirm": "Confirmar",
   "cancel": "Cancelar",
-  "defaultPair": "Sincronizar Meu Drive em %1"
+  "defaultPair": "Sincronizar Meu Drive em %1",
+  "defaultPairOnDemand": "Mostrar o OneDrive em %1 (sob demanda)",
+  "onDemandCache": "Sob demanda · %1 de %2 em cache",
+  "pendingUploads": {
+    "one": "%1 alteração aguardando envio",
+    "other": "%1 alterações aguardando envio"
+  }
 }

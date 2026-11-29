@@ -54,8 +54,25 @@ enum Cmd {
         #[arg(long)]
         confirm_deletes: bool,
     },
-    /// Libera uma exclusão em massa retida.
-    Confirm { pair: String },
+    /// Libera uma exclusão em massa retida (`--undo` desiste dela: os itens
+    /// voltam a aparecer na pasta sob demanda).
+    Confirm {
+        pair: String,
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Mantém offline um arquivo ou pasta de um par sob demanda (baixa e não
+    /// deixa sair do cache).
+    Pin { path: PathBuf },
+    /// Desfaz o `pin`: o conteúdo volta a poder sair do cache.
+    Unpin { path: PathBuf },
+    /// Uso do cache dos pares sob demanda (`--clear` libera o que pode ser
+    /// baixado de novo; edições pendentes e fixados ficam).
+    Cache {
+        pair: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
     /// Pausa um par (ou todos). Persiste entre reinícios.
     Pause { pair: Option<String> },
     /// Retoma um par (ou todos).
@@ -171,6 +188,10 @@ enum PairCmd {
     /// Remove o par (os arquivos locais e remotos são mantidos).
     Remove {
         name: String,
+        /// Remove mesmo com envios pendentes (par sob demanda); as edições não
+        /// enviadas ficam na pasta de cache para recuperação manual.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -280,6 +301,17 @@ pub async fn run(cli: Cli) -> Result<()> {
                     "a conta ainda é usada por: {}. Remova os pares antes ou use --with-pairs",
                     pairs.join(", ")
                 );
+            }
+            for p in cfg.pairs.iter().filter(|p| p.account == name) {
+                let n = ondemand_pending(&dirs, p);
+                if n > 0 {
+                    bail!(
+                        "o par {} tem {n} alteração(ões) ainda não enviada(s); espere o envio ou \
+                         remova-o antes com `pair remove {} --force`",
+                        p.name,
+                        p.name
+                    );
+                }
             }
             cfg.pairs.retain(|p| p.account != name);
             cfg.accounts.retain(|a| a.name != name);
@@ -402,17 +434,32 @@ pub async fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
-        Cmd::Pair(PairCmd::Remove { name }) => {
+        Cmd::Pair(PairCmd::Remove { name, force }) => {
             let (dirs, mut cfg) = load()?;
-            let before = cfg.pairs.len();
-            cfg.pairs.retain(|p| p.name != name);
-            if cfg.pairs.len() == before {
-                bail!("par {name} não encontrado");
+            let pair = cfg
+                .pair(&name)
+                .with_context(|| format!("par {name} não encontrado"))?
+                .clone();
+            let pending = ondemand_pending(&dirs, &pair);
+            if pending > 0 && !force {
+                bail!(
+                    "o par {name} tem {pending} alteração(ões) ainda não enviada(s); espere o envio \
+                     ou use --force (as edições ficam em {})",
+                    dirs.state.join("cache").join(&name).display()
+                );
             }
+            cfg.pairs.retain(|p| p.name != name);
             cfg.save(&dirs.config_file())?;
-            remove_pair_db(&dirs, &name);
-            println!("Par {name} removido (arquivos mantidos nos dois lados).");
+            // O daemon desmonta a pasta antes de o estado sumir.
             notify_reload(&dirs).await;
+            remove_pair_db(&dirs, &name);
+            let cache = dirs.state.join("cache").join(&name);
+            if pending == 0 {
+                let _ = std::fs::remove_dir_all(&cache);
+            } else {
+                println!("Edições não enviadas mantidas em {}", cache.display());
+            }
+            println!("Par {name} removido (arquivos mantidos nos dois lados).");
         }
 
         Cmd::Status { json } => {
@@ -488,9 +535,48 @@ pub async fn run(cli: Cli) -> Result<()> {
                 bail!("nenhum par encontrado");
             }
         }
-        Cmd::Confirm { pair } => {
+        Cmd::Confirm { pair, undo } => {
             let dirs = Dirs::get()?;
-            daemon_call(&dirs, Request::ConfirmDeletes { pair }).await?;
+            let req = if undo {
+                Request::UndoDeletes { pair }
+            } else {
+                Request::ConfirmDeletes { pair }
+            };
+            daemon_call(&dirs, req).await?;
+        }
+        Cmd::Pin { path } => pin(&path, true).await?,
+        Cmd::Unpin { path } => pin(&path, false).await?,
+        Cmd::Cache { pair, clear } => {
+            let (dirs, cfg) = load()?;
+            let pairs: Vec<&SyncPair> = cfg
+                .pairs
+                .iter()
+                .filter(|p| p.mode == PairMode::OnDemand)
+                .filter(|p| pair.as_deref().is_none_or(|x| x == p.name))
+                .collect();
+            if pairs.is_empty() {
+                bail!("nenhum par sob demanda correspondente");
+            }
+            for p in pairs {
+                let st = State::open(&dirs.pair_db(&p.name))?;
+                let dir = dirs.state.join("cache").join(&p.name);
+                if clear {
+                    let view = omarchy_drive_core::ondemand::pair::build_view(&st)?;
+                    let prot = omarchy_drive_core::ondemand::cache::pinned_files(&st, &view)?;
+                    let (n, bytes) =
+                        omarchy_drive_core::ondemand::cache::clear_clean(&st, &dir, &prot)?;
+                    println!("{}: {n} arquivo(s) liberado(s), {}", p.name, human(bytes));
+                }
+                let used = st.cache_used().unwrap_or(0);
+                let pinned = st.pinned().map(|v| v.len()).unwrap_or(0);
+                let pending = ondemand_pending(&dirs, p);
+                println!(
+                    "{}: {} de {} em cache, {pinned} fixado(s), {pending} envio(s) pendente(s)",
+                    p.name,
+                    human(used),
+                    human(p.cache_limit(&cfg.settings))
+                );
+            }
         }
         Cmd::Pause { pair } => daemon_call(&Dirs::get()?, Request::Pause { pair }).await?,
         Cmd::Resume { pair } => daemon_call(&Dirs::get()?, Request::Resume { pair }).await?,
@@ -579,6 +665,14 @@ fn print_status(d: &StatusDoc) {
         };
         println!("● {name} [{}] — {state}", p.provider);
         println!("  {} ↔ /{}", p.local, p.remote);
+        if p.mode.as_deref() == Some("on-demand") {
+            println!(
+                "  sob demanda: {} de {} em cache, {} envio(s) pendente(s)",
+                human(p.cache_used.unwrap_or(0)),
+                human(p.cache_limit.unwrap_or(0)),
+                p.pending_uploads.unwrap_or(0)
+            );
+        }
         if let Some(t) = p.last_sync {
             println!(
                 "  última sincronização: {}",
@@ -636,6 +730,57 @@ fn prepare_on_demand_dir(local: &std::path::Path) -> Result<()> {
         }
         Err(e) => Err(e).with_context(|| format!("lendo {}", local.display())),
     }
+}
+
+/// Alterações de um par sob demanda ainda não enviadas (0 no espelho ou sem
+/// estado).
+fn ondemand_pending(dirs: &Dirs, pair: &SyncPair) -> usize {
+    if pair.mode != PairMode::OnDemand || !dirs.pair_db(&pair.name).exists() {
+        return 0;
+    }
+    State::open(&dirs.pair_db(&pair.name))
+        .and_then(|st| omarchy_drive_core::ondemand::journal::load(&st))
+        .map(|ops| ops.len())
+        .unwrap_or(0)
+}
+
+/// `pin`/`unpin`: acha o par sob demanda que contém o caminho e marca o item.
+async fn pin(path: &std::path::Path, pinned: bool) -> Result<()> {
+    let (dirs, cfg) = load()?;
+    let abs = std::path::absolute(expand_tilde(path))?;
+    let pair = cfg
+        .pairs
+        .iter()
+        .filter(|p| p.mode == PairMode::OnDemand)
+        .find(|p| abs.starts_with(&p.local))
+        .with_context(|| format!("{} não está num par sob demanda", abs.display()))?;
+    let rel = abs
+        .strip_prefix(&pair.local)?
+        .to_string_lossy()
+        .trim_matches('/')
+        .to_string();
+    let st = State::open(&dirs.pair_db(&pair.name))?;
+    let view = omarchy_drive_core::ondemand::pair::build_view(&st)?;
+    let ino = view
+        .resolve(&rel)
+        .with_context(|| format!("{rel} não existe no par {}", pair.name))?;
+    st.set_pinned(ino, pinned)?;
+    drop(st);
+    if pinned {
+        println!("{} será mantido offline.", abs.display());
+        if dirs.socket().exists() {
+            let _ = ipc::call(
+                &dirs.socket(),
+                &Request::SyncNow {
+                    pair: Some(pair.name.clone()),
+                },
+            )
+            .await;
+        }
+    } else {
+        println!("{} pode sair do cache de novo.", abs.display());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

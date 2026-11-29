@@ -117,7 +117,11 @@ omarchy-drive status            # ou --json
 omarchy-drive sync [par]        # força um ciclo (roda local se o daemon estiver parado)
 omarchy-drive pause|resume [par]
 omarchy-drive conflicts [--clear]
-omarchy-drive confirm <par>     # libera exclusão em massa retida
+omarchy-drive confirm <par>     # libera exclusão em massa retida (--undo desiste dela; sob demanda)
+omarchy-drive pin ~/OneDrive/Projetos     # sob demanda: mantém offline (baixa e não sai do cache)
+omarchy-drive unpin ~/OneDrive/Projetos   # volta a poder sair do cache
+omarchy-drive cache [par] [--clear]       # uso do cache; --clear libera o que pode ser baixado de novo
+omarchy-drive pair remove <par> --force   # sob demanda com envios pendentes (edições ficam no cache)
 journalctl --user -u omarchy-drive -f
 ```
 
@@ -128,12 +132,20 @@ documento no Drive (exclusão vai para a lixeira). Editar o conteúdo do atalho 
 restaurado. Um atalho copiado de outro lugar, sem documento correspondente no Drive, é ignorado e
 aparece como aviso no status.
 
-**Arquivos sob demanda** (`--on-demand`, em desenvolvimento): a pasta do par vira uma montagem
-FUSE que mostra o drive inteiro sem ocupar espaço. Cada arquivo é baixado quando é aberto e fica
-num cache local com limite (`cache_max_bytes`, padrão 10 GiB, em `[settings]` ou por par). A pasta
-precisa estar vazia, porque o conteúdo ficaria escondido sob a montagem. Nesta versão o par é criado
-e gravado na configuração, mas o daemon ainda não o monta: ele aparece no status com erro até o
-modo ser concluído.
+**Arquivos sob demanda** (`--on-demand`, em validação): a pasta do par vira uma montagem FUSE que
+mostra o drive inteiro sem ocupar espaço. Cada arquivo é baixado quando é aberto (abrir espera o
+download; acima de 50 MB aparece uma notificação) e fica num cache local com limite
+(`cache_max_bytes`, padrão 10 GiB, em `[settings]` ou por par), em
+`~/.local/state/omarchy-drive/cache/<par>/`. Os menos usados saem do cache quando ele enche; os
+fixados com `pin`, os abertos e as edições ainda não enviadas nunca saem. Dá para criar, editar,
+renomear e apagar normalmente: as alterações são enviadas em segundo plano, 2 s depois de o arquivo
+ser fechado, com as mesmas garantias do modo espelho (conflito mantém as duas versões, exclusão vai
+para a lixeira, mais de `max_deletes_without_confirm` exclusões em 10 s ficam retidas até `confirm`).
+Sem rede, navegar e abrir o que está no cache continua funcionando e as edições esperam numa fila.
+Miniaturas e indexadores (Nautilus, localsearch) não disparam downloads; outros programas podem ser
+acrescentados em `ondemand_background_readers`. A pasta precisa estar vazia, porque o conteúdo ficaria
+escondido sob a montagem. No painel, uma conta do OneDrive sem pares ganha o botão "Mostrar o OneDrive
+em ~/OneDrive (sob demanda)".
 
 **Na barra:** clique esquerdo abre o painel, clique direito sincroniza, clique do meio
 pausa ou retoma. No painel, as teclas são `S` (sincronizar), `P` (pausar/retomar),

@@ -216,7 +216,7 @@ pub fn push(
             }) {
                 st.op_remove(o.seq)?;
             }
-            insert(st, ino, &op, base_rev, now, now)?;
+            insert(st, ino, &op, base_rev, now, ready_at)?;
             Ok(Pushed::Queued)
         }
         ViewOp::Create { .. } => {
@@ -241,6 +241,9 @@ pub fn push_delete(
     now: i64,
     max: usize,
 ) -> Result<u64> {
+    // A exclusão só pode ser executada depois da janela: assim todas as
+    // exclusões dela continuam no diário e contam juntas para a proteção
+    // (um `rm -r` lento não escapa com o worker rodando no meio).
     let r = push(
         st,
         ino,
@@ -250,7 +253,7 @@ pub fn push_delete(
         },
         None,
         now,
-        now,
+        now + DELETE_WINDOW_MS,
     )?;
     if r == Pushed::Queued
         && let Some(o) = load(st)?

@@ -61,6 +61,38 @@ impl From<anyhow::Error> for FsError {
 
 pub type FsResult<T> = std::result::Result<T, FsError>;
 
+/// Eventos de transferência para quem acompanha o par (status e notificações).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transfer {
+    /// Download ao abrir começou (`path` relativo ao par).
+    Started {
+        path: String,
+        size: u64,
+    },
+    Finished {
+        path: String,
+    },
+}
+
+pub type TransferHook = Box<dyn Fn(Transfer) + Send + Sync>;
+
+/// Visão da montagem direto do estado do par (árvore remota salva + diário).
+/// Usada também pela CLI, sem o daemon.
+pub fn build_view(s: &State) -> Result<View> {
+    let root_id = s
+        .remote_of_ino(ROOT_INO)?
+        .context("par sob demanda ainda não foi montado nenhuma vez")?;
+    let items = s.load_remote()?;
+    let mut with_ino = Vec::with_capacity(items.len());
+    for i in items {
+        if i.id == root_id {
+            continue;
+        }
+        with_ino.push((s.ino_for_remote(&i.id)?, i));
+    }
+    Ok(View::build(&root_id, with_ino, &journal::view_ops(s)?))
+}
+
 pub struct OnDemandPair {
     pub name: String,
     pub provider: Arc<dyn Provider>,
@@ -75,6 +107,11 @@ pub struct OnDemandPair {
     pub cache_over_limit: AtomicBool,
     /// Última cota conhecida do provedor (o `statfs` não vai à rede).
     pub quota: Mutex<Option<crate::provider::Quota>>,
+    /// Sinal para o laço do par: o diário mudou (envio, status e proteção
+    /// contra exclusão em massa não esperam a próxima consulta).
+    pub journal_changed: tokio::sync::Notify,
+    /// Recebe início e fim dos downloads feitos ao abrir.
+    pub on_transfer: Mutex<Option<TransferHook>>,
     seq: AtomicU64,
 }
 
@@ -102,6 +139,8 @@ impl OnDemandPair {
             view: RwLock::new(View::default()),
             cache_over_limit: AtomicBool::new(false),
             quota: Mutex::new(None),
+            journal_changed: tokio::sync::Notify::new(),
+            on_transfer: Mutex::new(None),
             seq: AtomicU64::new(0),
         };
         p.rebuild_view()?;
@@ -114,18 +153,15 @@ impl OnDemandPair {
 
     /// Remonta a visão a partir da árvore remota salva e do diário.
     pub fn rebuild_view(&self) -> Result<()> {
-        let v = self.st(|s| {
-            let items = s.load_remote()?;
-            let mut with_ino = Vec::with_capacity(items.len());
-            for i in items {
-                if i.id == self.root_id {
-                    continue;
-                }
-                with_ino.push((s.ino_for_remote(&i.id)?, i));
-            }
-            Ok(View::build(&self.root_id, with_ino, &journal::view_ops(s)?))
-        })?;
+        let v = self.st(|s| build_view(s))?;
         *self.view.write().unwrap() = v;
+        Ok(())
+    }
+
+    /// Depois de uma operação na montagem: visão nova e aviso ao laço.
+    fn after_change(&self) -> Result<()> {
+        self.rebuild_view()?;
+        self.journal_changed.notify_one();
         Ok(())
     }
 
@@ -190,11 +226,7 @@ impl OnDemandPair {
                 "leitor em segundo plano não baixa arquivos".into(),
             ));
         }
-        let p = self
-            .cache
-            .hydrate(&n)
-            .await
-            .map_err(|e| FsError::Unavailable(format!("{e:#}")))?;
+        let p = self.hydrate_reporting(&n).await?;
         if !n.native {
             let prot = self.cache.pinned_files(&self.view())?;
             let ev = self.cache.evict(self.cache_limit, &prot)?;
@@ -224,10 +256,33 @@ impl OnDemandPair {
             }
             return Ok(path);
         }
-        self.cache
-            .hydrate(&n)
+        self.hydrate_reporting(&n).await
+    }
+
+    /// Hidrata avisando início e fim quando há download de verdade.
+    async fn hydrate_reporting(&self, n: &Node) -> FsResult<PathBuf> {
+        let downloads = !n.native && !self.cache.is_fresh(n)?;
+        let path = self.view().path_of(n.ino).unwrap_or_else(|| n.name.clone());
+        let emit = |t: Transfer| {
+            if let Some(h) = self.on_transfer.lock().unwrap().as_ref() {
+                h(t);
+            }
+        };
+        if downloads {
+            emit(Transfer::Started {
+                path: path.clone(),
+                size: n.size,
+            });
+        }
+        let r = self
+            .cache
+            .hydrate(n)
             .await
-            .map_err(|e| FsError::Unavailable(format!("{e:#}")))
+            .map_err(|e| FsError::Unavailable(format!("{e:#}")));
+        if downloads {
+            emit(Transfer::Finished { path });
+        }
+        r
     }
 
     /// Primeira escrita (ou truncamento) num item: a cópia em cache passa a
@@ -278,7 +333,7 @@ impl OnDemandPair {
             )?;
             Ok(())
         })?;
-        self.rebuild_view()?;
+        self.after_change()?;
         Ok(())
     }
 
@@ -341,7 +396,7 @@ impl OnDemandPair {
             )?;
             Ok(ino)
         })?;
-        self.rebuild_view()?;
+        self.after_change()?;
         self.get(ino).ok_or(FsError::NotFound)
     }
 
@@ -362,7 +417,7 @@ impl OnDemandPair {
             return Err(FsError::IsDir);
         }
         self.delete_node(&n)?;
-        self.rebuild_view()?;
+        self.after_change()?;
         Ok(())
     }
 
@@ -376,7 +431,7 @@ impl OnDemandPair {
             return Err(FsError::NotEmpty);
         }
         self.delete_node(&n)?;
-        self.rebuild_view()?;
+        self.after_change()?;
         Ok(())
     }
 
@@ -449,11 +504,11 @@ impl OnDemandPair {
                 })?;
                 Ok(())
             })?;
-            self.rebuild_view()?;
+            self.after_change()?;
             self.content_changed(from)?;
             result = from;
         }
-        self.rebuild_view()?;
+        self.after_change()?;
         Ok(result)
     }
 

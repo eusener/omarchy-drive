@@ -21,7 +21,7 @@ impl std::fmt::Display for ProviderKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Account {
     /// Nome curto escolhido pelo usuário (ex.: `pessoal`, `trabalho`).
     pub name: String,
@@ -52,7 +52,7 @@ impl PairMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncPair {
     pub name: String,
     pub account: String,
@@ -92,7 +92,7 @@ impl SyncPair {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Intervalo de consulta de mudanças remotas, em segundos.
@@ -109,6 +109,9 @@ pub struct Settings {
     pub notifications: bool,
     /// Limite padrão do cache de conteúdo dos pares sob demanda, em bytes.
     pub cache_max_bytes: u64,
+    /// Processos extras (além da lista embutida) que não podem disparar
+    /// downloads na montagem sob demanda (miniaturas, indexadores).
+    pub ondemand_background_readers: Vec<String>,
 }
 
 impl Default for Settings {
@@ -120,11 +123,12 @@ impl Default for Settings {
             parallel_transfers: 4,
             notifications: true,
             cache_max_bytes: 10 * 1024 * 1024 * 1024,
+            ondemand_background_readers: Vec::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OAuthClients {
     /// Client OAuth "Desktop app" do Google Cloud.
     pub google_client_id: Option<String>,
@@ -145,6 +149,7 @@ pub struct Config {
     pub pairs: Vec<SyncPair>,
 }
 
+#[derive(Debug, Clone)]
 pub struct Dirs {
     pub config: PathBuf,
     pub state: PathBuf,

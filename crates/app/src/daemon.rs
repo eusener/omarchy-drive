@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use notify::{RecursiveMode, Watcher};
-use omarchy_drive_core::config::{Config, Dirs, Settings};
+use omarchy_drive_core::config::{Config, Dirs, PairMode, Settings, SyncPair};
 use omarchy_drive_core::engine::{PairEngine, ScanScope};
 use omarchy_drive_core::oauth::is_auth_expired;
 use omarchy_drive_core::state::State;
@@ -23,9 +23,13 @@ use tracing::{error, info, warn};
 use crate::ipc::{Request, Response};
 use crate::providers;
 
-enum PairCmd {
+pub(crate) enum PairCmd {
     SyncNow,
     ConfirmDeletes,
+    /// Desiste das exclusões retidas (só sob demanda).
+    UndoDeletes,
+    /// Para o par depois da operação em curso (sob demanda desmonta a pasta).
+    Stop,
 }
 
 struct PairHandle {
@@ -45,11 +49,18 @@ pub fn notify_desktop(settings: &Settings, title: &str, body: &str) {
     if !settings.notifications {
         return;
     }
-    let _ = std::process::Command::new("notify-send")
+    let child = std::process::Command::new("notify-send")
         .args(["-a", "omarchy-drive", "-i", "folder-remote", title, body])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+    // Espera o processo numa thread: sem o `wait`, cada notificação deixava
+    // um processo zumbi até o daemon encerrar.
+    if let Ok(mut c) = child {
+        std::thread::spawn(move || {
+            let _ = c.wait();
+        });
+    }
 }
 
 /// O servidor de notificações aceita botões de ação?
@@ -152,6 +163,10 @@ impl Supervisor {
                 .map(|a| (a.name.clone(), a.provider.to_string(), a.label.clone())),
         );
         for pair in self.cfg.pairs.clone() {
+            // Já rodando com a mesma configuração (recarga parcial).
+            if self.pairs.contains_key(&pair.name) {
+                continue;
+            }
             let account = self.cfg.account(&pair.account).cloned();
             self.status.update(&pair.name, |s| {
                 s.account = pair.account.clone();
@@ -185,21 +200,54 @@ impl Supervisor {
         }
     }
 
-    fn stop_all(&mut self) {
-        for (_, h) in self.pairs.drain() {
-            h.task.abort();
-        }
+    /// Para todos os pares (encerramento do daemon).
+    async fn stop_all(&mut self) {
+        let handles: Vec<PairHandle> = self.pairs.drain().map(|(_, h)| h).collect();
+        stop_handles(handles).await;
     }
 
-    fn reload(&mut self) -> Result<()> {
-        self.stop_all();
-        let old: Vec<String> = self.status.snapshot().pairs.into_keys().collect();
-        self.cfg = Config::load(&self.dirs.config_file())?;
-        for name in old {
-            if self.cfg.pair(&name).is_none() {
+    /// Recarrega a configuração reiniciando só os pares cuja configuração
+    /// (par, conta ou ajustes gerais) mudou: um par sob demanda reiniciado
+    /// desmonta a pasta, e programas com arquivos abertos nela perderiam o acesso.
+    async fn reload(&mut self) -> Result<()> {
+        let new = Config::load(&self.dirs.config_file())?;
+        let global_changed = new.settings != self.cfg.settings || new.oauth != self.cfg.oauth;
+        let snap = self.status.snapshot();
+        let stale: Vec<String> = self
+            .pairs
+            .iter()
+            .filter(|(name, h)| {
+                // Login expirado (reauth acabou de gravar tokens novos), erro ou
+                // tarefa encerrada: reinicia mesmo sem mudança na configuração.
+                let stuck = h.task.is_finished()
+                    || snap.pairs.get(*name).is_some_and(|p| {
+                        matches!(p.state, PairState::AuthExpired | PairState::Error)
+                    });
+                let (old_p, new_p) = (self.cfg.pair(name), new.pair(name));
+                let account = |c: &Config, p: Option<&SyncPair>| {
+                    p.and_then(|p| c.account(&p.account)).cloned()
+                };
+                stuck
+                    || global_changed
+                    || new_p.is_none()
+                    || old_p != new_p
+                    || account(&self.cfg, old_p) != account(&new, new_p)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut stopping = Vec::new();
+        for name in &stale {
+            if let Some(h) = self.pairs.remove(name) {
+                stopping.push(h);
+            }
+        }
+        stop_handles(stopping).await;
+        for name in self.status.snapshot().pairs.into_keys() {
+            if new.pair(&name).is_none() {
                 self.status.remove(&name);
             }
         }
+        self.cfg = new;
         self.start_all();
         Ok(())
     }
@@ -210,6 +258,18 @@ impl Supervisor {
             .account(&pair.account)
             .with_context(|| format!("conta {} não existe", pair.account))?;
         let provider = providers::build(&self.cfg, &self.tokens, account)?;
+        if pair.mode == PairMode::OnDemand {
+            let (tx, rx) = mpsc::channel(16);
+            let task = tokio::spawn(crate::ondemand::pair_loop(
+                pair.clone(),
+                self.dirs.clone(),
+                provider,
+                rx,
+                self.cfg.settings.clone(),
+                self.status.clone(),
+            ));
+            return Ok(PairHandle { tx, task });
+        }
         let state = State::open(&self.dirs.pair_db(&pair.name))?;
         let engine = PairEngine::new(
             pair.clone(),
@@ -225,7 +285,7 @@ impl Supervisor {
         Ok(PairHandle { tx, task })
     }
 
-    fn set_paused(&mut self, pair: Option<&str>, paused: bool) -> Result<String> {
+    async fn set_paused(&mut self, pair: Option<&str>, paused: bool) -> Result<String> {
         let mut n = 0;
         for p in self.cfg.pairs.iter_mut() {
             if pair.is_none_or(|x| x == p.name) {
@@ -235,7 +295,7 @@ impl Supervisor {
         }
         anyhow::ensure!(n > 0, "par não encontrado");
         self.cfg.save(&self.dirs.config_file())?;
-        self.reload()?;
+        self.reload().await?;
         Ok(format!(
             "{n} par(es) {}",
             if paused { "pausado(s)" } else { "retomado(s)" }
@@ -260,8 +320,9 @@ impl Supervisor {
             Request::ConfirmDeletes { pair } => {
                 self.send(Some(&pair), || PairCmd::ConfirmDeletes).await
             }
-            Request::Pause { pair } => self.set_paused(pair.as_deref(), true),
-            Request::Resume { pair } => self.set_paused(pair.as_deref(), false),
+            Request::UndoDeletes { pair } => self.send(Some(&pair), || PairCmd::UndoDeletes).await,
+            Request::Pause { pair } => self.set_paused(pair.as_deref(), true).await,
+            Request::Resume { pair } => self.set_paused(pair.as_deref(), false).await,
             Request::ClearConflicts { pair } => {
                 for name in self.status.snapshot().pairs.keys() {
                     if pair.as_deref().is_none_or(|x| x == name) {
@@ -270,7 +331,27 @@ impl Supervisor {
                 }
                 Ok("conflitos limpos".into())
             }
-            Request::Reload => self.reload().map(|_| "configuração recarregada".into()),
+            Request::Reload => self
+                .reload()
+                .await
+                .map(|_| "configuração recarregada".into()),
+        }
+    }
+}
+
+/// Pede parada aos pares e espera até 10 s (um envio ou uma desmontagem em
+/// curso termina); só então aborta.
+async fn stop_handles(handles: Vec<PairHandle>) {
+    for h in &handles {
+        let _ = h.tx.try_send(PairCmd::Stop);
+    }
+    for mut h in handles {
+        if tokio::time::timeout(Duration::from_secs(10), &mut h.task)
+            .await
+            .is_err()
+        {
+            warn!("par não parou em 10 s; abortando");
+            h.task.abort();
         }
     }
 }
@@ -455,7 +536,8 @@ async fn pair_loop(
                         confirm = true;
                         continue;
                     }
-                    None => return,
+                    Some(PairCmd::UndoDeletes) => continue,
+                    Some(PairCmd::Stop) | None => return,
                 }
             }
             Err(e) => {
@@ -511,7 +593,8 @@ async fn pair_loop(
                     engine.retry_failed_now();
                 }
                 Some(PairCmd::ConfirmDeletes) => confirm = true,
-                None => return,
+                Some(PairCmd::UndoDeletes) => {}
+                Some(PairCmd::Stop) | None => return,
             },
         }
     }
@@ -530,7 +613,7 @@ fn trim_heap() {
 
 /// Espera até a próxima consulta remota: o intervalo base dobra a cada ciclo
 /// ocioso seguido, até `poll_interval_max_secs`.
-fn poll_wait(settings: &Settings, idle_streak: u32) -> Duration {
+pub(crate) fn poll_wait(settings: &Settings, idle_streak: u32) -> Duration {
     let base = settings.poll_interval_secs.max(1);
     let max = settings.poll_interval_max_secs.max(base);
     Duration::from_secs(base.saturating_mul(1 << idle_streak.min(16)).min(max))
@@ -584,14 +667,14 @@ pub async fn run(dirs: Dirs) -> Result<()> {
                 let _ = w.write_all(out.as_bytes()).await;
             }
             _ = hup.recv() => {
-                if let Err(e) = sup.reload() { error!("reload falhou: {e:#}"); }
+                if let Err(e) = sup.reload().await { error!("reload falhou: {e:#}"); }
             }
             _ = tokio::signal::ctrl_c() => break,
             _ = term.recv() => break,
         }
     }
     info!("encerrando");
-    sup.stop_all();
+    sup.stop_all().await;
     let _ = std::fs::remove_file(&socket);
     let _ = std::fs::remove_file(&status_file);
     Ok(())

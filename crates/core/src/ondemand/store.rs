@@ -346,8 +346,21 @@ impl State {
     }
 
     /// "Sincronizar agora": operações em espera (estabilidade ou recuo) podem
-    /// rodar já. Exclusões retidas continuam retidas.
+    /// rodar já. Exclusões retidas continuam retidas, e as recentes esperam a
+    /// janela da proteção.
     pub fn ops_expedite(&self) -> Result<()> {
+        // Exclusões recentes continuam esperando a janela da proteção contra
+        // exclusão em massa; só as que estão em recuo por falha adiantam.
+        self.conn.execute(
+            "UPDATE od_ops SET next_try = 0 WHERE kind != 'delete' OR attempts > 0",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Adianta tudo, inclusive exclusões recentes (só para testes: no uso
+    /// normal as exclusões esperam a janela da proteção).
+    pub fn ops_expedite_all(&self) -> Result<()> {
         self.conn.execute("UPDATE od_ops SET next_try = 0", [])?;
         Ok(())
     }

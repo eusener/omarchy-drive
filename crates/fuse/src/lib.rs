@@ -6,6 +6,8 @@
 
 pub mod fs;
 
+pub use fuser;
+
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 

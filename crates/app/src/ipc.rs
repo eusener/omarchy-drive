@@ -10,11 +10,25 @@ use tokio::net::UnixStream;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
-    SyncNow { pair: Option<String> },
-    Pause { pair: Option<String> },
-    Resume { pair: Option<String> },
-    ConfirmDeletes { pair: String },
-    ClearConflicts { pair: Option<String> },
+    SyncNow {
+        pair: Option<String>,
+    },
+    Pause {
+        pair: Option<String>,
+    },
+    Resume {
+        pair: Option<String>,
+    },
+    ConfirmDeletes {
+        pair: String,
+    },
+    /// Desiste das exclusões retidas de um par sob demanda.
+    UndoDeletes {
+        pair: String,
+    },
+    ClearConflicts {
+        pair: Option<String>,
+    },
     Reload,
 }
 

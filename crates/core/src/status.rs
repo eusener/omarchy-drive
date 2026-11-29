@@ -60,6 +60,18 @@ pub struct PairStatus {
     pub warnings: Vec<String>,
     pub quota_used: Option<u64>,
     pub quota_total: Option<u64>,
+    /// `"on-demand"` nos pares sob demanda; ausente no espelho (os campos
+    /// abaixo também), para o status dos pares espelho não mudar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Bytes no cache de conteúdo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_limit: Option<u64>,
+    /// Operações locais ainda não aplicadas no provedor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_uploads: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -251,6 +263,30 @@ mod tests {
         // Recarga da configuração preserva o estado de autenticação conhecido.
         hub.set_accounts([("pessoal".into(), "gdrive".into(), "a@b.c".into())]);
         assert_eq!(hub.snapshot().accounts["pessoal"].auth, AuthState::Expired);
+    }
+
+    #[test]
+    fn par_espelho_serializa_igual_e_sob_demanda_traz_campos_novos() {
+        let hub = StatusHub::new(None);
+        hub.update("drive", |s| s.state = PairState::Idle);
+        hub.update("od", |s| {
+            s.mode = Some("on-demand".into());
+            s.cache_used = Some(3_200_000_000);
+            s.cache_limit = Some(10_737_418_240);
+            s.pending_uploads = Some(2);
+        });
+        let v = serde_json::to_value(hub.snapshot()).unwrap();
+        assert_eq!(v["version"], 2);
+        let espelho = v["pairs"]["drive"].as_object().unwrap();
+        for k in ["mode", "cache_used", "cache_limit", "pending_uploads"] {
+            assert!(!espelho.contains_key(k), "par espelho ganhou {k}");
+        }
+        assert_eq!(v["pairs"]["od"]["mode"], "on-demand");
+        assert_eq!(v["pairs"]["od"]["pending_uploads"], 2);
+        // Leitor antigo (sem os campos) e novo continuam lendo o documento.
+        let d: StatusDoc = serde_json::from_value(v).unwrap();
+        assert_eq!(d.pairs["od"].cache_limit, Some(10_737_418_240));
+        assert_eq!(d.pairs["drive"].mode, None);
     }
 
     #[test]

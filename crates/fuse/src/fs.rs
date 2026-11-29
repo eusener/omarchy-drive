@@ -71,9 +71,12 @@ fn io_errno(e: &std::io::Error) -> Errno {
     Errno::from_i32(e.raw_os_error().unwrap_or(libc::EIO))
 }
 
+/// Sem data do provedor (a raiz, por exemplo): o momento em que o processo
+/// começou, em vez de 1970.
 fn to_time(ms: i64) -> SystemTime {
+    static START: std::sync::OnceLock<SystemTime> = std::sync::OnceLock::new();
     if ms <= 0 {
-        UNIX_EPOCH
+        *START.get_or_init(SystemTime::now)
     } else {
         UNIX_EPOCH + Duration::from_millis(ms as u64)
     }

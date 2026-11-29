@@ -110,7 +110,7 @@ impl Env {
             parallel: 4,
         };
         for _ in 0..10 {
-            self.state.lock().unwrap().ops_expedite().unwrap();
+            self.state.lock().unwrap().ops_expedite_all().unwrap();
             let before = journal::load(&self.state.lock().unwrap()).unwrap();
             let r = self.rt.block_on(wb.run_round()).unwrap();
             assert_eq!(

@@ -40,7 +40,6 @@ Panel {
   readonly property bool authorizing: auth !== null && auth.state === "authorizing" && authAlive
   // Resultado recente (10 min) de um fluxo que terminou ou cujo processo morreu.
   readonly property bool authNotice: auth !== null && !authorizing && nowMs - auth.startedMs < 600000
-  readonly property var firstAccount: accounts.length > 0 ? accounts[0] : null
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -89,8 +88,7 @@ Panel {
     run(["account", "remove", name, "--with-pairs"])
   }
   function addDefaultPair(acc) {
-    var gd = acc.provider === "gdrive"
-    run(["pair", "add", gd ? "drive" : "onedrive", "--account", acc.name, "--local", gd ? "~/GoogleDrive" : "~/OneDrive"])
+    run(Model.defaultPair(acc, pairs).args)
   }
 
   function relativeTime(iso) {
@@ -288,6 +286,18 @@ Panel {
                 color: root.dim
               }
               PlainLabel {
+                visible: modelData.onDemand
+                text: strings.t("onDemandCache")
+                  .arg(Model.humanBytes(modelData.cacheUsed, Commons.I18n.formatNumber))
+                  .arg(Model.humanBytes(modelData.cacheLimit, Commons.I18n.formatNumber))
+                color: root.dim
+              }
+              PlainLabel {
+                visible: modelData.onDemand && modelData.pendingUploads > 0
+                text: strings.tn("pendingUploads", modelData.pendingUploads).arg(Commons.I18n.formatNumber(modelData.pendingUploads))
+                color: root.foreground
+              }
+              PlainLabel {
                 visible: modelData.pendingDeletes > 0
                 text: strings.tn("heldDeletes", modelData.pendingDeletes).arg(Commons.I18n.formatNumber(modelData.pendingDeletes))
                 color: root.urgent
@@ -362,6 +372,22 @@ Panel {
                 onClicked: root.reauth(modelData.name)
               }
 
+              // Conta sem nenhuma pasta: um clique cria o par padrão (OneDrive
+              // sob demanda, para não baixar o drive inteiro).
+              Button {
+                readonly property var plan: Model.defaultPair(modelData, root.pairs)
+                visible: root.running && modelData.pairs.length === 0 && !modelData.expired
+                text: (plan.onDemand ? strings.t("defaultPairOnDemand") : strings.t("defaultPair")).arg(plan.local)
+                iconText: "\u{F04E6}"
+                foreground: root.foreground
+                bordered: true
+                horizontalPadding: 8
+                verticalPadding: 3
+                iconSize: Style.font.bodySmall
+                fontSize: Style.font.bodySmall
+                onClicked: root.addDefaultPair(modelData)
+              }
+
               // Confirmação inline antes de desconectar.
               Column {
                 visible: root.confirmRemove === modelData.name
@@ -395,22 +421,6 @@ Panel {
                 }
               }
             }
-          }
-
-          // Conta conectada sem nenhuma pasta: um clique cria o par padrão.
-          Button {
-            visible: root.running && root.pairs.length === 0 && root.firstAccount !== null && !root.firstAccount.expired
-            text: root.firstAccount
-              ? strings.t("defaultPair").arg(root.firstAccount.provider === "gdrive" ? "~/GoogleDrive" : "~/OneDrive")
-              : ""
-            iconText: "\u{F04E6}"
-            foreground: root.foreground
-            bordered: true
-            horizontalPadding: 8
-            verticalPadding: 4
-            iconSize: Style.font.bodySmall
-            fontSize: Style.font.bodySmall
-            onClicked: root.addDefaultPair(root.firstAccount)
           }
 
           // Progresso do login.
