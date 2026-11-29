@@ -30,9 +30,9 @@
 
 ## 5. Validação real
 
-- [ ] 5.1 Num par de teste do Google Drive: espelho com arquivos → sob demanda (sem downloads, mesmos arquivos) → fixar e liberar pelo painel → sob demanda → espelho (baixa só o que falta, sem conflitos); verificar pela API do Drive que nada foi apagado nem reenviado
-- [ ] 5.2 Repetir a 5.1 num par de teste do OneDrive e conferir o atributo estendido com `getfattr` e o navegador do painel no par `onedrive` real; verificar pela API do Graph
-- [ ] 5.3 Rodar `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `qmllint` e atualizar o roadmap; verificar a saída
+- [x] 5.1 Num par de teste do Google Drive: espelho com arquivos → sob demanda (sem downloads, mesmos arquivos) → fixar e liberar pelo painel → sob demanda → espelho (baixa só o que falta, sem conflitos); verificar pela API do Drive que nada foi apagado nem reenviado
+- [x] 5.2 Repetir a 5.1 num par de teste do OneDrive e conferir o atributo estendido com `getfattr` e o navegador do painel no par `onedrive` real; verificar pela API do Graph
+- [x] 5.3 Rodar `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `qmllint` e atualizar o roadmap; verificar a saída
 
 ## Workflow follow-up
 
