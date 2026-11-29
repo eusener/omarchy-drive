@@ -1,6 +1,10 @@
 mod auth_flow;
 mod cli;
+#[cfg(test)]
+#[path = "../../core/tests/common/mod.rs"]
+mod common;
 mod daemon;
+mod fileops;
 mod ipc;
 mod ondemand;
 mod providers;

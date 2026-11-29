@@ -66,8 +66,8 @@ enum Cmd {
     Pin { path: PathBuf },
     /// Desfaz o `pin`: o conteúdo volta a poder sair do cache.
     Unpin { path: PathBuf },
-    /// Lista uma pasta de um par sob demanda com o estado de cada item
-    /// (cloud, offline, pinned, syncing).
+    /// Lista uma pasta de um par com o estado de cada item (sob demanda:
+    /// cloud, offline, pinned, syncing; espelho: synced, syncing).
     Ls {
         path: PathBuf,
         #[arg(long)]
@@ -75,6 +75,35 @@ enum Cmd {
         /// Máximo de itens (pastas primeiro, por nome).
         #[arg(long, default_value_t = 500)]
         limit: usize,
+    },
+    /// Versões de um arquivo guardadas pelo provedor (a atual primeiro).
+    Versions {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restaura uma versão anterior (vira a atual; o histórico fica).
+    Restore {
+        path: PathBuf,
+        version: String,
+        /// Versão que era a atual na listagem: recusa se o arquivo mudou.
+        #[arg(long)]
+        expect_current: Option<String>,
+    },
+    /// Grava uma versão antiga fora dos pares, sem sobrescrever nada
+    /// (padrão: pasta de downloads, com a data no nome).
+    SaveVersion {
+        path: PathBuf,
+        version: String,
+        dest: Option<PathBuf>,
+    },
+    /// Link do arquivo ou pasta na web (`--copy` copia, `--open` abre).
+    Link {
+        path: PathBuf,
+        #[arg(long, conflicts_with = "open")]
+        copy: bool,
+        #[arg(long)]
+        open: bool,
     },
     /// "Liberar espaço": desafixa e tira do cache o que pode ser baixado de
     /// novo (edições pendentes ficam; arquivos abertos saem ao fechar).
@@ -580,6 +609,29 @@ pub async fn run(cli: Cli) -> Result<()> {
         Cmd::Unpin { path } => availability(&path, "unpin").await?,
         Cmd::Free { path } => availability(&path, "free").await?,
         Cmd::Ls { path, json, limit } => ls(&path, json, limit).await?,
+        Cmd::Versions { path, json } => versions_cmd(&path, json).await?,
+        Cmd::Restore {
+            path,
+            version,
+            expect_current,
+        } => restore_cmd(&path, &version, expect_current).await?,
+        Cmd::SaveVersion {
+            path,
+            version,
+            dest,
+        } => {
+            let req = Request::SaveVersion {
+                path: abs_path(&path)?.to_string_lossy().into_owned(),
+                version,
+                dest: dest
+                    .map(|d| abs_path(&d))
+                    .transpose()?
+                    .map(|d| d.to_string_lossy().into_owned()),
+            };
+            let r = file_request(req).await?;
+            println!("Versão salva em {}", r["saved"].as_str().unwrap_or("?"));
+        }
+        Cmd::Link { path, copy, open } => link_cmd(&path, copy, open).await?,
         Cmd::Pair(PairCmd::Mode {
             name,
             mode,
@@ -1013,7 +1065,30 @@ async fn availability(path: &std::path::Path, action: &str) -> Result<()> {
 async fn ls(path: &std::path::Path, json: bool, limit: usize) -> Result<()> {
     let (dirs, cfg) = load()?;
     let abs = abs_path(path)?;
-    let (pair, rel) = resolve_ondemand_path(&cfg, &abs)?;
+    let canon = omarchy_drive_core::locate::canonical(&abs);
+    let (pair, rel) = omarchy_drive_core::locate::find_pair(&cfg, &canon)?;
+    let doc = if pair.mode == PairMode::Mirror {
+        // Espelho: o disco e o estado bastam (sem daemon e sem rede).
+        let st = State::open(&dirs.pair_db(&pair.name))?;
+        let kind = cfg
+            .account(&pair.account)
+            .map(|a| providers::hash_kind(a.provider))
+            .with_context(|| format!("conta {} não existe", pair.account))?;
+        let listing = omarchy_drive_core::locate::list_mirror(&st, pair, &rel, kind, limit)?;
+        serde_json::json!({ "pair": pair.name, "mode": "mirror", "listing": listing })
+    } else {
+        ls_ondemand(&dirs, &cfg, &abs, limit).await?
+    };
+    print_listing(&doc, json)
+}
+
+async fn ls_ondemand(
+    dirs: &Dirs,
+    cfg: &Config,
+    abs: &std::path::Path,
+    limit: usize,
+) -> Result<serde_json::Value> {
+    let (pair, rel) = resolve_ondemand_path(cfg, abs)?;
     let req = Request::ListDir {
         path: abs.to_string_lossy().into_owned(),
         limit,
@@ -1022,7 +1097,7 @@ async fn ls(path: &std::path::Path, json: bool, limit: usize) -> Result<()> {
         Ok(r) if r.ok => serde_json::from_str(&r.message)?,
         Ok(r) => bail!("{}", r.message),
         Err(_) => {
-            let (st, view, cache_dir) = offline_view(&dirs, pair)?;
+            let (st, view, cache_dir) = offline_view(dirs, pair)?;
             let facts = omarchy_drive_core::ondemand::availability::Facts::load(&st, &cache_dir)?;
             let ino = view
                 .resolve(&rel)
@@ -1030,9 +1105,13 @@ async fn ls(path: &std::path::Path, json: bool, limit: usize) -> Result<()> {
             let listing =
                 omarchy_drive_core::ondemand::availability::list_dir(&view, &facts, ino, limit)
                     .with_context(|| format!("{} não é uma pasta", abs.display()))?;
-            serde_json::json!({ "pair": pair.name, "listing": listing })
+            serde_json::json!({ "pair": pair.name, "mode": "on-demand", "listing": listing })
         }
     };
+    Ok(doc)
+}
+
+fn print_listing(doc: &serde_json::Value, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string(&doc)?);
         return Ok(());
@@ -1046,6 +1125,7 @@ async fn ls(path: &std::path::Path, json: bool, limit: usize) -> Result<()> {
             "offline" => "offline",
             "pinned" => "sempre offline",
             "syncing" => "enviando",
+            "synced" => "sincronizado",
             _ => state,
         };
         let dir = it["dir"].as_bool().unwrap_or(false);
@@ -1064,6 +1144,189 @@ async fn ls(path: &std::path::Path, json: bool, limit: usize) -> Result<()> {
     if total > items.len() {
         println!("… mais {} item(ns) (use --limit)", total - items.len());
     }
+    Ok(())
+}
+
+/// Versões e links: pelo daemon quando ele roda (fila do par, token do
+/// daemon), direto no provedor quando não. Devolve o JSON da resposta.
+async fn file_request(req: Request) -> Result<serde_json::Value> {
+    let (dirs, cfg) = load()?;
+    let msg = match ipc::call(&dirs.socket(), &req).await {
+        Ok(r) if r.ok => r.message,
+        Ok(r) => bail!("{}", r.message),
+        Err(_) => {
+            let (path, op) = req.file_op().context("não é uma operação de arquivo")?;
+            let abs = omarchy_drive_core::locate::canonical(std::path::Path::new(path));
+            let (pair, rel) = omarchy_drive_core::locate::find_pair(&cfg, &abs)?;
+            let acc = cfg
+                .account(&pair.account)
+                .with_context(|| format!("conta {} não existe", pair.account))?;
+            let provider =
+                providers::build(&cfg, &token_store::detect(&dirs.tokens_dir()).await, acc)?;
+            crate::fileops::execute(
+                &op.with_rel(rel),
+                provider.as_ref(),
+                &dirs.pair_db(&pair.name),
+                pair,
+                &cfg.pairs,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(crate::fileops::describe(&e)))?
+        }
+    };
+    Ok(serde_json::from_str(&msg)?)
+}
+
+async fn versions_cmd(path: &std::path::Path, json: bool) -> Result<()> {
+    let req = Request::Versions {
+        path: abs_path(path)?.to_string_lossy().into_owned(),
+    };
+    let doc = file_request(req).await?;
+    if json {
+        println!("{}", serde_json::to_string(&doc)?);
+        return Ok(());
+    }
+    let vs = doc["versions"].as_array().cloned().unwrap_or_default();
+    if doc["pending"].as_bool() == Some(true) {
+        println!("(há uma edição local ainda não enviada)");
+    }
+    for v in &vs {
+        let when = v["modified_ms"]
+            .as_i64()
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "?".into());
+        let size = v["size"].as_u64().map(human).unwrap_or_default();
+        println!(
+            "{:<6} {when}  {size:>9}  {:<20} {}",
+            if v["current"].as_bool() == Some(true) {
+                "atual"
+            } else {
+                ""
+            },
+            v["author"].as_str().unwrap_or(""),
+            v["id"].as_str().unwrap_or("")
+        );
+    }
+    if vs.len() <= 1 {
+        println!("sem versões anteriores guardadas pelo provedor");
+    }
+    Ok(())
+}
+
+async fn restore_cmd(
+    path: &std::path::Path,
+    version: &str,
+    expect_current: Option<String>,
+) -> Result<()> {
+    let abs = abs_path(path)?.to_string_lossy().into_owned();
+    let expect = match expect_current {
+        Some(e) => e,
+        None => {
+            let doc = file_request(Request::Versions { path: abs.clone() }).await?;
+            let cur = doc["versions"]
+                .as_array()
+                .and_then(|vs| vs.iter().find(|v| v["current"].as_bool() == Some(true)))
+                .and_then(|v| v["id"].as_str())
+                .context("o provedor não informou a versão atual")?
+                .to_string();
+            eprintln!("aviso: sem --expect-current, a conferência usa a versão lida agora ({cur})");
+            cur
+        }
+    };
+    file_request(Request::Restore {
+        path: abs.clone(),
+        version: version.into(),
+        expect_current: Some(expect),
+    })
+    .await?;
+    println!("Versão {version} restaurada: {abs} é atualizado na próxima sincronização.");
+    Ok(())
+}
+
+/// Código de saída quando o link não pôde ser copiado (impresso para cópia manual).
+const EXIT_NO_CLIPBOARD: i32 = 3;
+
+async fn link_cmd(path: &std::path::Path, copy: bool, open: bool) -> Result<()> {
+    let req = Request::Link {
+        path: abs_path(path)?.to_string_lossy().into_owned(),
+    };
+    let doc = file_request(req).await?;
+    let link = doc["link"]
+        .as_str()
+        .context("resposta sem link")?
+        .to_string();
+    if open {
+        open_detached("xdg-open", &link)?;
+        println!("{link}");
+    } else if copy {
+        match copy_to_clipboard(&link) {
+            Ok(()) => println!("Link copiado: {link}"),
+            Err(e) => {
+                println!("{link}");
+                eprintln!("não foi possível copiar ({e:#}); copie o link acima");
+                std::process::exit(EXIT_NO_CLIPBOARD);
+            }
+        }
+    } else {
+        println!("{link}");
+    }
+    Ok(())
+}
+
+/// `wl-copy` com o link na entrada. Saídas em /dev/null: o filho que fica
+/// servindo a área de transferência não pode segurar a saída de quem chamou
+/// (o painel esperaria para sempre). Espera no máximo 5 s.
+fn copy_to_clipboard(text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("wl-copy não encontrado")?;
+    child
+        .stdin
+        .take()
+        .context("sem entrada do wl-copy")?
+        .write_all(text.as_bytes())?;
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(st) = child.try_wait()? {
+            anyhow::ensure!(st.success(), "wl-copy falhou ({st})");
+            return Ok(());
+        }
+        if start.elapsed() > std::time::Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("wl-copy não respondeu em 5 s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Abre sem prender a CLI: grupo de processos próprio e saídas em /dev/null.
+fn open_detached(program: &str, arg: &str) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("{program} não encontrado"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    // Dá tempo de o xdg-open repassar ao navegador antes de a CLI sair.
+    std::thread::sleep(std::time::Duration::from_millis(300));
     Ok(())
 }
 

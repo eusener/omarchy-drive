@@ -314,7 +314,7 @@ pub async fn pair_loop(
     let mut last_quota: Option<Instant> = None;
     let mut idle_streak: u32 = 0;
     let mut notified_hold = false;
-    loop {
+    'main: loop {
         if last_quota.is_none_or(|t| t.elapsed() >= QUOTA_EVERY)
             && let Ok(q) = running.od.provider.quota().await
         {
@@ -378,32 +378,44 @@ pub async fn pair_loop(
         } else {
             crate::daemon::poll_wait(&settings, idle_streak.saturating_sub(1))
         };
-        tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
-            _ = running.od.journal_changed.notified() => {
-                // Junta uma rajada de operações (um `rm -r`, uma cópia) numa
-                // passada só.
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                idle_streak = 0;
-            }
-            cmd = rx.recv() => match cmd {
-                Some(PairCmd::SyncNow) => {
-                    let _ = running.od.state.lock().unwrap().ops_expedite();
+        let until = tokio::time::Instant::now() + wait;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(until) => {}
+                _ = running.od.journal_changed.notified() => {
+                    // Junta uma rajada de operações (um `rm -r`, uma cópia) numa
+                    // passada só.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                     idle_streak = 0;
                 }
-                Some(PairCmd::ConfirmDeletes) => {
-                    let n = journal::release_held(&running.od.state.lock().unwrap()).unwrap_or(0);
-                    info!(pair = %name, n, "exclusões retidas confirmadas");
-                }
-                Some(PairCmd::UndoDeletes) => {
-                    let r = journal::undo_held(&running.od.state.lock().unwrap());
-                    if let Ok(inos) = r {
-                        info!(pair = %name, n = inos.len(), "exclusões retidas desfeitas");
-                        let _ = running.od.rebuild_view();
+                cmd = rx.recv() => match cmd {
+                    Some(PairCmd::SyncNow) => {
+                        let _ = running.od.state.lock().unwrap().ops_expedite();
+                        idle_streak = 0;
                     }
-                }
-                Some(PairCmd::Stop) | None => break,
-            },
+                    Some(PairCmd::ConfirmDeletes) => {
+                        let n = journal::release_held(&running.od.state.lock().unwrap()).unwrap_or(0);
+                        info!(pair = %name, n, "exclusões retidas confirmadas");
+                    }
+                    Some(PairCmd::UndoDeletes) => {
+                        let r = journal::undo_held(&running.od.state.lock().unwrap());
+                        if let Ok(inos) = r {
+                            info!(pair = %name, n = inos.len(), "exclusões retidas desfeitas");
+                            let _ = running.od.rebuild_view();
+                        }
+                    }
+                    // Entre passadas; só a restauração antecipa a próxima, que
+                    // relê o remoto e descarta a cópia velha do cache.
+                    Some(PairCmd::File(c)) => {
+                        if !c.run(running.od.provider.as_ref(), &pair).await {
+                            continue;
+                        }
+                        idle_streak = 0;
+                    }
+                    Some(PairCmd::Stop) | None => break 'main,
+                },
+            }
+            break;
         }
     }
     let _ = published.send(None);

@@ -31,6 +31,8 @@ pub(crate) enum PairCmd {
     UndoDeletes,
     /// Para o par depois da operação em curso (sob demanda desmonta a pasta).
     Stop,
+    /// Versões e link de um arquivo, entre duas passadas.
+    File(crate::fileops::FileOpCmd),
 }
 
 struct PairHandle {
@@ -448,8 +450,41 @@ impl Supervisor {
         Ok(format!("enviado para {n} par(es)"))
     }
 
+    /// Põe uma operação de arquivo na fila do par dono do caminho. A resposta
+    /// chega pelo canal devolvido (quem chama espera fora do laço do socket).
+    fn file_op(
+        &self,
+        path: &str,
+        op: crate::fileops::FileOp,
+    ) -> Result<tokio::sync::oneshot::Receiver<crate::fileops::Reply>> {
+        use omarchy_drive_core::locate::{canonical, find_pair};
+        let abs = canonical(std::path::Path::new(path));
+        let (pair, rel) = find_pair(&self.cfg, &abs)?;
+        let h = self
+            .pairs
+            .get(&pair.name)
+            .with_context(|| format!("o par {} não está ativo", pair.name))?;
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let cmd = crate::fileops::FileOpCmd {
+            op: op.with_rel(rel),
+            db: self.dirs.pair_db(&pair.name),
+            all_pairs: self.cfg.pairs.clone(),
+            deadline: tokio::time::Instant::now() + crate::fileops::QUEUE_WAIT,
+            reply,
+        };
+        h.tx.try_send(PairCmd::File(cmd))
+            .map_err(|_| anyhow::anyhow!("par ocupado; tente de novo em instantes"))?;
+        Ok(rx)
+    }
+
     async fn handle(&mut self, req: Request) -> Result<String> {
         match req {
+            Request::Versions { .. }
+            | Request::Restore { .. }
+            | Request::SaveVersion { .. }
+            | Request::Link { .. } => {
+                anyhow::bail!("operação de arquivo fora da fila do par")
+            }
             Request::SyncNow { pair } => self.send(pair.as_deref(), || PairCmd::SyncNow).await,
             Request::ConfirmDeletes { pair } => {
                 self.send(Some(&pair), || PairCmd::ConfirmDeletes).await
@@ -476,6 +511,7 @@ impl Supervisor {
                     .with_context(|| format!("{path} não é uma pasta"))?;
                 Ok(serde_json::to_string(&serde_json::json!({
                     "pair": name,
+                    "mode": "on-demand",
                     "listing": listing,
                 }))?)
             }
@@ -739,19 +775,24 @@ async fn pair_loop(
                         .unwrap_or_default();
                     notify_auth_expired(&settings, account, label);
                 }
-                match rx.recv().await {
-                    Some(PairCmd::SyncNow) => {
-                        force_full = true;
-                        engine.retry_failed_now();
-                        continue;
+                loop {
+                    match rx.recv().await {
+                        Some(PairCmd::SyncNow) => {
+                            force_full = true;
+                            engine.retry_failed_now();
+                        }
+                        Some(PairCmd::ConfirmDeletes) => confirm = true,
+                        Some(PairCmd::UndoDeletes) => {}
+                        // Responde (com o erro de autenticação) sem novo ciclo.
+                        Some(PairCmd::File(c)) => {
+                            c.run(engine.provider().as_ref(), &engine.pair).await;
+                            continue;
+                        }
+                        Some(PairCmd::Stop) | None => return,
                     }
-                    Some(PairCmd::ConfirmDeletes) => {
-                        confirm = true;
-                        continue;
-                    }
-                    Some(PairCmd::UndoDeletes) => continue,
-                    Some(PairCmd::Stop) | None => return,
+                    break;
                 }
+                continue;
             }
             Err(e) => {
                 // Keyring bloqueado: espera o desbloqueio sem notificar nem pedir senha.
@@ -786,29 +827,40 @@ async fn pair_loop(
         } else {
             poll_wait(&settings, idle_streak)
         };
-        tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
-            Some(()) = ev_rx.recv() => {
-                // Espera o disco "assentar": 2,5 s sem eventos (máx. 30 s).
-                let start = tokio::time::Instant::now();
-                loop {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(2500)) => break,
-                        Some(()) = ev_rx.recv() => {
-                            if start.elapsed() > Duration::from_secs(30) { break; }
+        let until = tokio::time::Instant::now() + wait;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(until) => {}
+                Some(()) = ev_rx.recv() => {
+                    // Espera o disco "assentar": 2,5 s sem eventos (máx. 30 s).
+                    let start = tokio::time::Instant::now();
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(2500)) => break,
+                            Some(()) = ev_rx.recv() => {
+                                if start.elapsed() > Duration::from_secs(30) { break; }
+                            }
                         }
                     }
                 }
+                cmd = rx.recv() => match cmd {
+                    Some(PairCmd::SyncNow) => {
+                        force_full = true;
+                        engine.retry_failed_now();
+                    }
+                    Some(PairCmd::ConfirmDeletes) => confirm = true,
+                    Some(PairCmd::UndoDeletes) => {}
+                    // Entre passadas, nunca no meio de uma. Só a restauração
+                    // antecipa a próxima passada (para baixar a versão).
+                    Some(PairCmd::File(c)) => {
+                        if !c.run(engine.provider().as_ref(), &engine.pair).await {
+                            continue;
+                        }
+                    }
+                    Some(PairCmd::Stop) | None => return,
+                },
             }
-            cmd = rx.recv() => match cmd {
-                Some(PairCmd::SyncNow) => {
-                    force_full = true;
-                    engine.retry_failed_now();
-                }
-                Some(PairCmd::ConfirmDeletes) => confirm = true,
-                Some(PairCmd::UndoDeletes) => {}
-                Some(PairCmd::Stop) | None => return,
-            },
+            break;
         }
     }
 }
@@ -868,7 +920,37 @@ pub async fn run(dirs: Dirs) -> Result<()> {
                     Ok(Ok(Some(l))) => l,
                     _ => continue,
                 };
-                let resp = match serde_json::from_str::<Request>(&line) {
+                let req = serde_json::from_str::<Request>(&line);
+                // Versões e links esperam a vez na fila do par (até 60 s) numa
+                // tarefa à parte, sem travar o socket.
+                if let Ok(r) = &req
+                    && let Some((path, op)) = r.file_op()
+                {
+                    let queued = sup.file_op(path, op);
+                    tokio::spawn(async move {
+                        let resp = match queued {
+                            Err(e) => Response { ok: false, message: format!("{e:#}") },
+                            Ok(rx) => match tokio::time::timeout(crate::fileops::QUEUE_WAIT, rx).await {
+                                Ok(Ok(Ok(m))) => Response { ok: true, message: m },
+                                Ok(Ok(Err(m))) => Response { ok: false, message: m },
+                                Ok(Err(_)) => Response {
+                                    ok: false,
+                                    message: "o par não atendeu (montando, offline ou parando); tente de novo".into(),
+                                },
+                                Err(_) => Response {
+                                    ok: false,
+                                    message: "par ocupado; tente de novo em instantes".into(),
+                                },
+                            },
+                        };
+                        if let Ok(mut out) = serde_json::to_string(&resp) {
+                            out.push('\n');
+                            let _ = w.write_all(out.as_bytes()).await;
+                        }
+                    });
+                    continue;
+                }
+                let resp = match req {
                     Ok(req) => match sup.handle(req).await {
                         Ok(m) => Response { ok: true, message: m },
                         Err(e) => Response { ok: false, message: format!("{e:#}") },
@@ -948,5 +1030,168 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(poll_wait(&fixo, 5).as_secs(), 30);
+    }
+}
+
+#[cfg(test)]
+mod file_op_tests {
+    use std::sync::atomic::Ordering;
+
+    use omarchy_drive_core::config::SyncPair;
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::common::MemProvider;
+    use crate::fileops::{FileOp, FileOpCmd, Reply};
+
+    struct Env {
+        dir: tempfile::TempDir,
+        mem: Arc<MemProvider>,
+        pair: SyncPair,
+    }
+
+    fn env() -> Env {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Drive");
+        std::fs::create_dir_all(&root).unwrap();
+        let mem = MemProvider::new();
+        mem.remote_write("a.txt", b"v1 original");
+        mem.remote_write("a.txt", b"v2 editado");
+        for i in 0..4 {
+            mem.remote_write(&format!("lento{i}.bin"), b"x");
+        }
+        let pair = SyncPair {
+            name: "t".into(),
+            account: "a".into(),
+            local: root,
+            remote: "".into(),
+            include: vec![],
+            ignore: vec![],
+            download_only: false,
+            full_scan_only: false,
+            paused: false,
+            mode: PairMode::Mirror,
+            cache_max_bytes: None,
+        };
+        Env { dir, mem, pair }
+    }
+
+    impl Env {
+        fn db(&self) -> std::path::PathBuf {
+            self.dir.path().join("par.sqlite")
+        }
+
+        /// Sobe o laço do par (espelho) com o MemProvider.
+        fn spawn(&self) -> (mpsc::Sender<PairCmd>, JoinHandle<()>) {
+            let engine = PairEngine::new(
+                self.pair.clone(),
+                self.mem.clone(),
+                State::open(&self.db()).unwrap(),
+                Settings::default(),
+                Arc::new(StatusHub::new(None)),
+            )
+            .unwrap()
+            .with_trash_dir(self.dir.path().join("Trash"));
+            let (tx, rx) = mpsc::channel(16);
+            let task = tokio::spawn(pair_loop(
+                engine,
+                rx,
+                Settings::default(),
+                Arc::new(StatusHub::new(None)),
+            ));
+            (tx, task)
+        }
+
+        fn cmd(&self, op: FileOp, wait: Duration) -> (PairCmd, oneshot::Receiver<Reply>) {
+            let (reply, rx) = oneshot::channel();
+            let c = FileOpCmd {
+                op,
+                db: self.db(),
+                all_pairs: vec![self.pair.clone()],
+                deadline: tokio::time::Instant::now() + wait,
+                reply,
+            };
+            (PairCmd::File(c), rx)
+        }
+
+        fn versions(&self) -> usize {
+            self.mem
+                .inner
+                .lock()
+                .unwrap()
+                .history
+                .values()
+                .map(Vec::len)
+                .sum()
+        }
+    }
+
+    fn restore(version: &str) -> FileOp {
+        FileOp::Restore {
+            rel: "a.txt".into(),
+            version: version.into(),
+            expect: None,
+        }
+    }
+
+    /// A restauração espera a passada em curso: quando responde, a passada
+    /// inicial (lenta) já baixou tudo, e o par baixa a versão restaurada logo
+    /// em seguida.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restauracao_espera_a_passada_e_dispara_outra() {
+        let e = env();
+        e.mem.download_delay_ms.store(300, Ordering::SeqCst);
+        let (tx, task) = e.spawn();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Primeira versão do a.txt (a antiga) no MemProvider tem id "1".
+        let (cmd, rx) = e.cmd(restore("1"), Duration::from_secs(30));
+        tx.send(cmd).await.unwrap();
+        let r = rx.await.unwrap();
+        assert!(r.is_ok(), "{r:?}");
+        for i in 0..4 {
+            assert!(
+                e.pair.local.join(format!("lento{i}.bin")).exists(),
+                "a restauração rodou antes de a passada terminar"
+            );
+        }
+        e.mem.download_delay_ms.store(0, Ordering::SeqCst);
+        let a = e.pair.local.join("a.txt");
+        for _ in 0..50 {
+            if std::fs::read(&a).ok().as_deref() == Some(b"v1 original") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(std::fs::read(&a).unwrap(), b"v1 original");
+        let _ = tx.send(PairCmd::Stop).await;
+        task.await.unwrap();
+    }
+
+    /// Pedido que venceu na fila (par ocupado) é descartado sem executar.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pedido_vencido_na_fila_nao_restaura() {
+        let e = env();
+        e.mem.download_delay_ms.store(300, Ordering::SeqCst);
+        let (tx, task) = e.spawn();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = e.versions();
+        let (cmd, rx) = e.cmd(restore("1"), Duration::from_millis(200));
+        tx.send(cmd).await.unwrap();
+        // Quem pediu desiste no prazo (é o que o socket faz) e recebe erro.
+        let got = tokio::time::timeout(Duration::from_millis(200), rx).await;
+        assert!(got.is_err(), "o par respondeu no meio da passada");
+        // A passada termina e o pedido vencido é descartado.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            e.versions(),
+            before,
+            "a restauração não pode acontecer depois"
+        );
+        assert_eq!(
+            std::fs::read(e.pair.local.join("a.txt")).unwrap(),
+            b"v2 editado"
+        );
+        let _ = tx.send(PairCmd::Stop).await;
+        task.await.unwrap();
     }
 }

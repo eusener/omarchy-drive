@@ -52,6 +52,62 @@ pub enum Request {
         pair: Option<String>,
     },
     Reload,
+    /// Versões de um arquivo (caminho absoluto num par); resposta em JSON.
+    Versions {
+        path: String,
+    },
+    /// Restaura `version`; `expect_current` é a versão atual vista na listagem.
+    Restore {
+        path: String,
+        version: String,
+        expect_current: Option<String>,
+    },
+    /// Grava a versão fora dos pares (padrão: pasta de downloads).
+    SaveVersion {
+        path: String,
+        version: String,
+        dest: Option<String>,
+    },
+    /// Link do item na web.
+    Link {
+        path: String,
+    },
+}
+
+impl Request {
+    /// Operação de arquivo executada pela tarefa do par (pode esperar a fila).
+    pub fn file_op(&self) -> Option<(&str, crate::fileops::FileOp)> {
+        use crate::fileops::FileOp;
+        Some(match self {
+            Request::Versions { path } => (path, FileOp::Versions { rel: String::new() }),
+            Request::Restore {
+                path,
+                version,
+                expect_current,
+            } => (
+                path,
+                FileOp::Restore {
+                    rel: String::new(),
+                    version: version.clone(),
+                    expect: expect_current.clone(),
+                },
+            ),
+            Request::SaveVersion {
+                path,
+                version,
+                dest,
+            } => (
+                path,
+                FileOp::Save {
+                    rel: String::new(),
+                    version: version.clone(),
+                    dest: dest.as_ref().map(std::path::PathBuf::from),
+                },
+            ),
+            Request::Link { path } => (path, FileOp::Link { rel: String::new() }),
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -98,6 +98,55 @@ pub fn resolve(st: &State, pair: &SyncPair, rel: &str, kind: HashKind) -> Result
     }
 }
 
+/// Item remoto de qualquer tipo (arquivo, pasta ou documento nativo), para o
+/// link. Recusa só o que não existe ou ainda não foi enviado.
+pub fn resolve_item(st: &State, pair: &SyncPair, rel: &str) -> Result<RemoteItem> {
+    match pair.mode {
+        PairMode::Mirror => {
+            if rel.is_empty() {
+                let root = st
+                    .get(crate::remote_sync::KV_ROOT)?
+                    .ok_or(LocateError::NotFound)?;
+                // A raiz nem sempre está na árvore salva: basta o id para o link.
+                return Ok(st.remote_item(&root)?.unwrap_or(RemoteItem {
+                    id: root,
+                    parent_id: None,
+                    name: String::new(),
+                    is_dir: true,
+                    size: 0,
+                    mtime_ms: 0,
+                    rev: String::new(),
+                    hash: None,
+                    native: false,
+                }));
+            }
+            let base = st.load_base()?;
+            match base.get(rel) {
+                Some(b) => Ok(st.remote_item(&b.remote_id)?.ok_or(LocateError::NotFound)?),
+                None if pair.local.join(rel).exists() => Err(LocateError::NotUploaded.into()),
+                None => Err(LocateError::NotFound.into()),
+            }
+        }
+        PairMode::OnDemand => {
+            let view = build_view(st)?;
+            let ino = view.resolve(rel).ok_or(LocateError::NotFound)?;
+            let n = view.get(ino).ok_or(LocateError::NotFound)?;
+            let id = n.remote_id.clone().ok_or(LocateError::NotUploaded)?;
+            Ok(RemoteItem {
+                id,
+                parent_id: view.get(n.parent).and_then(|p| p.remote_id.clone()),
+                name: n.name.clone(),
+                is_dir: n.is_dir,
+                size: n.size,
+                mtime_ms: n.mtime_ms,
+                rev: n.rev.clone().unwrap_or_default(),
+                hash: n.hash.clone(),
+                native: n.native,
+            })
+        }
+    }
+}
+
 fn resolve_mirror(st: &State, pair: &SyncPair, rel: &str, kind: HashKind) -> Result<Located> {
     let local = pair.local.join(rel);
     let base = st.load_base()?;

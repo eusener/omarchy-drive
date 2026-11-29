@@ -124,7 +124,7 @@ impl Env {
         State::open(&self.db()).unwrap()
     }
     async fn versions(&self, rel: &str) -> Vec<omarchy_drive_core::FileVersion> {
-        versions::list(self.mem.as_ref(), &self.st(), &self.pair, rel)
+        shim::list(self.mem.as_ref(), &self.st(), &self.pair, rel)
             .await
             .unwrap()
             .1
@@ -167,7 +167,7 @@ fn write_old(path: &Path, data: &[u8]) {
 }
 
 async fn restore_err(e: &Env, rel: &str, id: &str, expect: Option<&str>) -> String {
-    versions::restore(e.mem.as_ref(), &e.st(), &e.pair, rel, id, expect)
+    shim::restore(e.mem.as_ref(), &e.st(), &e.pair, rel, id, expect)
         .await
         .unwrap_err()
         .to_string()
@@ -221,7 +221,7 @@ async fn restaurar_recusas() {
 async fn restaurar_no_espelho_sem_conflito_e_mantendo_o_historico() {
     let e = env().await;
     let vs = e.versions("a.txt").await;
-    versions::restore(
+    shim::restore(
         e.mem.as_ref(),
         &e.st(),
         &e.pair,
@@ -251,7 +251,7 @@ async fn restaurar_no_espelho_sem_conflito_e_mantendo_o_historico() {
 async fn edicao_local_logo_depois_da_restauracao_vira_conflito_com_as_duas() {
     let e = env().await;
     let vs = e.versions("a.txt").await;
-    versions::restore(e.mem.as_ref(), &e.st(), &e.pair, "a.txt", &vs[1].id, None)
+    shim::restore(e.mem.as_ref(), &e.st(), &e.pair, "a.txt", &vs[1].id, None)
         .await
         .unwrap();
     write_old(&e.root().join("a.txt"), b"editei antes do ciclo");
@@ -303,7 +303,7 @@ async fn restaurar_no_sob_demanda_invalida_o_cache_e_rebaixa_o_fixado() {
 
     for rel in ["a.txt", "Docs/b.txt"] {
         let vs = e.versions(rel).await;
-        versions::restore(
+        shim::restore(
             e.mem.as_ref(),
             &e.st(),
             &e.pair,
@@ -344,7 +344,7 @@ async fn salvar_versao_antiga_fora_dos_pares() {
             .to_string_lossy()
             .starts_with("a (versão ")
     );
-    let got = versions::save(
+    let got = shim::save(
         e.mem.as_ref(),
         &e.st(),
         &e.pair,
@@ -363,7 +363,7 @@ async fn salvar_versao_antiga_fora_dos_pares() {
     );
 
     // Destino existente: recusado sem mexer nele.
-    let err = versions::save(
+    let err = shim::save(
         e.mem.as_ref(),
         &e.st(),
         &e.pair,
@@ -378,7 +378,7 @@ async fn salvar_versao_antiga_fora_dos_pares() {
 
     // Dentro do par, inclusive por link simbólico.
     std::os::unix::fs::symlink(e.root(), e.dir.path().join("atalho")).unwrap();
-    let err = versions::save(
+    let err = shim::save(
         e.mem.as_ref(),
         &e.st(),
         &e.pair,
@@ -395,7 +395,7 @@ async fn salvar_versao_antiga_fora_dos_pares() {
     e.mem.corrupt_download.store(true, Ordering::SeqCst);
     let ruim = out.join("ruim.txt");
     assert!(
-        versions::save(
+        shim::save(
             e.mem.as_ref(),
             &e.st(),
             &e.pair,
@@ -412,4 +412,57 @@ async fn salvar_versao_antiga_fora_dos_pares() {
         .map(|d| d.unwrap().file_name())
         .collect();
     assert_eq!(restos.len(), 1, "só a cópia boa: {restos:?}");
+}
+
+/// Resolve o caminho e chama o núcleo (que recebe o item já resolvido).
+mod shim {
+    use std::path::{Path, PathBuf};
+
+    use anyhow::Result;
+    use omarchy_drive_core::config::SyncPair;
+    use omarchy_drive_core::locate::{Located, resolve};
+    use omarchy_drive_core::provider::Provider;
+    use omarchy_drive_core::state::State;
+    use omarchy_drive_core::versions;
+    use omarchy_drive_core::{FileVersion, RemoteItem};
+
+    fn loc(p: &dyn Provider, st: &State, pair: &SyncPair, rel: &str) -> Result<Located> {
+        resolve(st, pair, rel, p.hash_kind())
+    }
+
+    pub async fn list(
+        p: &dyn Provider,
+        st: &State,
+        pair: &SyncPair,
+        rel: &str,
+    ) -> Result<(Located, Vec<FileVersion>)> {
+        let l = loc(p, st, pair, rel)?;
+        let vs = versions::list(p, &l).await?;
+        Ok((l, vs))
+    }
+
+    pub async fn restore(
+        p: &dyn Provider,
+        st: &State,
+        pair: &SyncPair,
+        rel: &str,
+        id: &str,
+        expect: Option<&str>,
+    ) -> Result<RemoteItem> {
+        let l = loc(p, st, pair, rel)?;
+        versions::restore(p, pair, &l, id, expect).await
+    }
+
+    pub async fn save(
+        p: &dyn Provider,
+        st: &State,
+        pair: &SyncPair,
+        rel: &str,
+        id: &str,
+        dest: Option<&Path>,
+        all: &[SyncPair],
+    ) -> Result<PathBuf> {
+        let l = loc(p, st, pair, rel)?;
+        versions::save(p, &l, id, dest, all).await
+    }
 }

@@ -1,26 +1,21 @@
 //! Versões de um arquivo de um par: listar, restaurar (com as pré-condições
 //! que protegem edições) e salvar uma versão antiga fora dos pares.
+//!
+//! Recebem o item já resolvido (`locate::resolve`): o estado SQLite é lido
+//! antes e nunca fica preso durante as chamadas de rede.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
 use crate::config::SyncPair;
-use crate::locate::{Located, canonical, resolve};
+use crate::locate::{Located, canonical};
 use crate::model::{FileVersion, HashKind, RemoteItem, validate_version_id};
 use crate::provider::Provider;
-use crate::state::State;
 
-/// Item resolvido e as versões guardadas pelo provedor.
-pub async fn list(
-    provider: &dyn Provider,
-    st: &State,
-    pair: &SyncPair,
-    rel: &str,
-) -> Result<(Located, Vec<FileVersion>)> {
-    let loc = resolve(st, pair, rel, provider.hash_kind())?;
-    let vs = provider.versions(&loc.item).await?;
-    Ok((loc, vs))
+/// Versões guardadas pelo provedor (a atual primeiro).
+pub async fn list(provider: &dyn Provider, loc: &Located) -> Result<Vec<FileVersion>> {
+    provider.versions(&loc.item).await
 }
 
 /// Restaura a versão `version_id`. `expect_current` é a versão atual que o
@@ -28,9 +23,8 @@ pub async fn list(
 /// nesse meio tempo), a restauração é recusada.
 pub async fn restore(
     provider: &dyn Provider,
-    st: &State,
     pair: &SyncPair,
-    rel: &str,
+    loc: &Located,
     version_id: &str,
     expect_current: Option<&str>,
 ) -> Result<RemoteItem> {
@@ -44,12 +38,12 @@ pub async fn restore(
             pair.name
         );
     }
-    let (loc, vs) = list(provider, st, pair, rel).await?;
     if loc.pending {
         bail!(
             "o arquivo tem uma edição local ainda não enviada; espere o envio antes de restaurar"
         );
     }
+    let vs = list(provider, loc).await?;
     let target = vs
         .iter()
         .find(|v| v.id == version_id)
@@ -93,15 +87,13 @@ pub fn downloads_dir() -> PathBuf {
 /// sem sobrescrever nada e nunca dentro de um par. Devolve o caminho gravado.
 pub async fn save(
     provider: &dyn Provider,
-    st: &State,
-    pair: &SyncPair,
-    rel: &str,
+    loc: &Located,
     version_id: &str,
     dest: Option<&Path>,
     all_pairs: &[SyncPair],
 ) -> Result<PathBuf> {
     validate_version_id(version_id).map_err(anyhow::Error::msg)?;
-    let (loc, vs) = list(provider, st, pair, rel).await?;
+    let vs = list(provider, loc).await?;
     let v = vs
         .iter()
         .find(|v| v.id == version_id)

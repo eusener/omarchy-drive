@@ -19,6 +19,14 @@ pub struct Client {
 const README_HINT: &str = "veja a seção \"Credenciais OAuth\" do README";
 
 /// Client padrão embutido na compilação (`packaging/oauth.env`), se houver.
+/// Hash de conteúdo que o provedor informa.
+pub fn hash_kind(kind: ProviderKind) -> omarchy_drive_core::HashKind {
+    match kind {
+        ProviderKind::Gdrive => omarchy_drive_core::HashKind::Md5,
+        ProviderKind::Onedrive => omarchy_drive_core::HashKind::QuickXor,
+    }
+}
+
 fn default_client(kind: ProviderKind) -> Option<Client> {
     let (id, secret) = match kind {
         ProviderKind::Gdrive => (
