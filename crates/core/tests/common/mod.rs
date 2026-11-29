@@ -56,6 +56,9 @@ pub struct MemProvider {
     pub fail_restore: std::sync::atomic::AtomicBool,
     /// Listagem completa em páginas deste tamanho (0 = tudo de uma vez).
     pub list_page: AtomicUsize,
+    /// Como o Drive: a revisão sobe sozinha logo depois do envio, sem mudar o
+    /// conteúdo (a resposta do envio ainda traz a anterior).
+    pub bump_rev_after_upload: std::sync::atomic::AtomicBool,
 }
 
 impl MemProvider {
@@ -350,6 +353,11 @@ impl Provider for MemProvider {
                 it
             }
         };
+        if self.bump_rev_after_upload.load(Ordering::SeqCst) {
+            let (it, _) = g.items.get_mut(&item.id).unwrap();
+            it.rev = (it.rev.parse::<u64>().unwrap() + 1).to_string();
+            Self::touch(&mut g, &item.id);
+        }
         Ok(item)
     }
     async fn create_folder(&self, parent: &str, name: &str) -> Result<RemoteItem> {

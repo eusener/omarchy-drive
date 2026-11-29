@@ -284,6 +284,27 @@ impl Writeback {
         })
     }
 
+    /// O remoto mudou desde a versão em que a edição local se baseou? Revisão
+    /// diferente só conta se o conteúdo também for outro: o Drive sobe a
+    /// revisão sozinho logo depois do envio. Sem hash dos dois lados, vale a
+    /// revisão. Base vazia (edição órfã da queda) é sempre conflito.
+    fn edited_remotely(&self, o: &Op, cur: &RemoteItem) -> Result<bool> {
+        let Some(base) = &o.base_rev else {
+            return Ok(false);
+        };
+        if base.is_empty() {
+            return Ok(true);
+        }
+        if *base == cur.rev {
+            return Ok(false);
+        }
+        let base_hash = self.st(|s| s.cache_get(o.ino))?.and_then(|e| e.hash);
+        Ok(match (base_hash, &cur.hash) {
+            (Some(a), Some(b)) => a != *b,
+            _ => true,
+        })
+    }
+
     /// Gravação num item que já existe no provedor, com conferência de
     /// conflito logo antes do envio (o upload dos provedores não tem
     /// pré-condição de revisão).
@@ -322,9 +343,7 @@ impl Writeback {
         };
 
         let parent = cur.parent_id.clone().unwrap_or(root.clone());
-        if let Some(base) = &o.base_rev
-            && *base != cur.rev
-        {
+        if self.edited_remotely(o, &cur)? {
             // Editado nos dois lados: a versão remota fica com o nome original
             // e a local vira a cópia de conflito.
             let cname = conflict_name(&cur.name);

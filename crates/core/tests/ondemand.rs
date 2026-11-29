@@ -886,3 +886,62 @@ async fn liberar_espaco_respeita_editados_e_abertos() {
     assert!(!e.cache.path(ino("aberto.txt")).exists());
     assert_eq!(e.cache.used().unwrap(), 300);
 }
+
+/// O Drive sobe a revisão sozinho logo depois do envio, sem mudar o conteúdo.
+/// Uma segunda edição baseada na resposta do envio não pode virar conflito; só
+/// conteúdo remoto diferente da base conta como edição do outro lado.
+#[tokio::test]
+async fn revisao_que_sobe_sozinha_depois_do_envio_nao_vira_conflito() {
+    use omarchy_drive_core::ondemand::pair::OnDemandPair;
+    let e = env();
+    e.mem.remote_write("plano.md", b"v1");
+    e.refresh().await;
+    e.mem.bump_rev_after_upload.store(true, Ordering::SeqCst);
+    let od = OnDemandPair::new(
+        "t".into(),
+        e.mem.clone(),
+        e.state.clone(),
+        e.cache.clone(),
+        "root".into(),
+        false,
+        50,
+        1 << 30,
+    )
+    .unwrap();
+    let ino = od.view().resolve("plano.md").unwrap();
+    // Edição pelo caminho da montagem: abre para escrita, grava e fecha.
+    let edit = |data: &[u8]| {
+        od.begin_write(ino).unwrap();
+        std::fs::write(e.cache.path(ino), data).unwrap();
+        od.content_changed(ino).unwrap();
+        e.state.lock().unwrap().ops_expedite_all().unwrap();
+    };
+    let node = od.view().get(ino).unwrap().clone();
+    e.cache.hydrate(&node).await.unwrap();
+    edit(b"v2");
+    assert_eq!(e.writeback(1).run_round().await.unwrap().done, 1);
+    assert_eq!(e.mem.remote_read("plano.md").unwrap(), b"v2");
+    // Segunda edição antes de o remoto ser relido (base = revisão da resposta).
+    od.rebuild_view().unwrap();
+    edit(b"v3");
+    assert_eq!(e.writeback(1).run_round().await.unwrap().done, 1);
+    assert_eq!(e.mem.remote_read("plano.md").unwrap(), b"v3");
+    assert!(
+        !e.mem.remote_names().iter().any(|n| n.contains("conflito")),
+        "conflito falso: {:?}",
+        e.mem.remote_names()
+    );
+
+    // Edição remota de verdade (conteúdo diferente) continua virando conflito.
+    od.rebuild_view().unwrap();
+    edit(b"v4 local");
+    e.mem.remote_write("plano.md", b"v4 remoto");
+    assert_eq!(e.writeback(1).run_round().await.unwrap().done, 1);
+    assert_eq!(e.mem.remote_read("plano.md").unwrap(), b"v4 remoto");
+    assert!(
+        e.mem
+            .remote_names()
+            .iter()
+            .any(|n| n.starts_with("plano (conflito "))
+    );
+}

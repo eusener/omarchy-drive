@@ -336,10 +336,13 @@ impl OnDemandPair {
             if e.as_ref().is_some_and(|e| e.dirty) {
                 return Ok(());
             }
+            // Numa entrada suja, `hash` é o da versão-base (quem lê o hash de
+            // uma entrada confere `dirty` antes): o envio usa para distinguir
+            // edição remota de revisão que só subiu (o Drive faz isso).
             s.cache_put(&CacheEntry {
                 ino,
                 rev: e.as_ref().and_then(|e| e.rev.clone()).or(n.rev.clone()),
-                hash: None,
+                hash: n.hash.clone(),
                 size,
                 last_access: now_ms(),
                 dirty: true,
