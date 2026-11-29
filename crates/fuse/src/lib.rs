@@ -37,7 +37,11 @@ pub fn mount_config(pair: &str, read_only: bool) -> Config {
     let mut c = Config::default();
     c.mount_options = vec![
         MountOption::FSName(format!("omarchy-drive:{pair}")),
-        MountOption::Subtype("omarchy-drive".into()),
+        // O GIO decide se uma montagem é remota pelo tipo, numa lista fixa
+        // (sem tipo genérico para FUSE de nuvem). Como `fuse.sshfs`, o Nautilus
+        // com miniaturas "só locais" e o localsearch deixam a pasta em paz em vez
+        // de baixar tudo para gerar miniaturas e índices.
+        MountOption::Subtype("sshfs".into()),
         MountOption::DefaultPermissions,
         MountOption::NoAtime,
         MountOption::NoDev,

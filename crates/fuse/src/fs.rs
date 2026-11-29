@@ -23,15 +23,21 @@ use tracing::{debug, warn};
 use crate::TTL;
 
 /// Processos que não podem disparar downloads (miniaturas e indexadores).
+/// Os nomes são o `comm` do processo, truncado pelo kernel em 15 caracteres.
 pub const DEFAULT_BACKGROUND_READERS: &[&str] = &[
     "gnome-thumbnail",
     "gdk-pixbuf-thum",
+    // GNOME 49+: imagens via glycin; PDF via Papers; documentos de escritório via libgsf.
+    "glycin-thumbnai",
+    "papers-thumbnai",
+    "gsf-office-thum",
     "ffmpegthumbnail",
     "totem-video-thu",
     "evince-thumbnai",
     "tumblerd",
     "localsearch-ext",
     "localsearch-3",
+    "localsearch-wri",
     "tracker-extract",
     "tracker-miner-f",
     "baloo_file",
@@ -62,6 +68,7 @@ fn errno(e: &FsError) -> Errno {
         FsError::NotDir => Errno::ENOTDIR,
         FsError::IsDir => Errno::EISDIR,
         FsError::ReadOnly => Errno::EROFS,
+        FsError::Denied => Errno::EACCES,
         FsError::InvalidName(_) => Errno::EINVAL,
         FsError::Unavailable(_) | FsError::Other(_) => Errno::EIO,
     }
@@ -256,7 +263,7 @@ impl Filesystem for OnDemandFs {
             let path: PathBuf = match path {
                 Ok(p) => p,
                 Err(e) => {
-                    if !matches!(e, FsError::Unavailable(_)) || allow_download {
+                    if !matches!(e, FsError::Denied) {
                         warn!(pair = %pair.name, ino = ino.0, "abertura falhou: {e}");
                     }
                     return reply.error(errno(&e));

@@ -132,7 +132,7 @@ documento no Drive (exclusão vai para a lixeira). Editar o conteúdo do atalho 
 restaurado. Um atalho copiado de outro lugar, sem documento correspondente no Drive, é ignorado e
 aparece como aviso no status.
 
-**Arquivos sob demanda** (`--on-demand`, em validação): a pasta do par vira uma montagem FUSE que
+**Arquivos sob demanda** (`--on-demand`): a pasta do par vira uma montagem FUSE que
 mostra o drive inteiro sem ocupar espaço. Cada arquivo é baixado quando é aberto (abrir espera o
 download; acima de 50 MB aparece uma notificação) e fica num cache local com limite
 (`cache_max_bytes`, padrão 10 GiB, em `[settings]` ou por par), em
@@ -142,8 +142,12 @@ renomear e apagar normalmente: as alterações são enviadas em segundo plano, 2
 ser fechado, com as mesmas garantias do modo espelho (conflito mantém as duas versões, exclusão vai
 para a lixeira, mais de `max_deletes_without_confirm` exclusões em 10 s ficam retidas até `confirm`).
 Sem rede, navegar e abrir o que está no cache continua funcionando e as edições esperam numa fila.
-Miniaturas e indexadores (Nautilus, localsearch) não disparam downloads; outros programas podem ser
-acrescentados em `ondemand_background_readers`. A pasta precisa estar vazia, porque o conteúdo ficaria
+Miniaturas e indexadores não disparam downloads: a montagem aparece como `fuse.sshfs` para o GIO, que
+a trata como remota (com miniaturas "só locais", o padrão do Nautilus, elas não são geradas ali), e
+processos como o localsearch recebem "permissão negada" ao abrir o que não está em cache; outros
+programas podem ser acrescentados em `ondemand_background_readers`. A primeira montagem lista o drive
+inteiro antes de mostrar o conteúdo (cerca de 4 minutos para 30 mil itens no OneDrive); depois disso
+só as mudanças são buscadas. A pasta precisa estar vazia, porque o conteúdo ficaria
 escondido sob a montagem. No painel, uma conta do OneDrive sem pares ganha o botão "Mostrar o OneDrive
 em ~/OneDrive (sob demanda)".
 
@@ -188,5 +192,5 @@ OMARCHY_DRIVE_LOG=debug cargo run -p omarchy-drive -- daemon
 | Limite de banda e pausa em rede medida | ⏳ |
 | Varredura local incremental pelo inotify, com reconciliação completa periódica | ✅ |
 | Emblemas no gerenciador de arquivos (Nautilus) e "copiar link" no menu de contexto | ⏳ |
-| Arquivos sob demanda via FUSE (estilo ExpanDrive) | ⏳ fase 2 |
+| Arquivos sob demanda via FUSE (estilo ExpanDrive), com cache, "manter offline" e fila offline | ✅ |
 | Histórico de versões e "restaurar versão" pela CLI | ⏳ |

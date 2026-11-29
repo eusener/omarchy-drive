@@ -32,8 +32,12 @@ pub enum FsError {
     IsDir,
     ReadOnly,
     InvalidName(String),
-    /// Conteúdo indisponível (sem rede, hash divergente, leitor em segundo plano).
+    /// Conteúdo indisponível (sem rede, hash divergente).
     Unavailable(String),
+    /// Leitor em segundo plano (miniaturas, indexadores) não pode baixar.
+    /// Vira "permissão negada": um erro de E/S faz alguns desses programas
+    /// quebrarem (o extrator do localsearch termina com segfault).
+    Denied,
     Other(anyhow::Error),
 }
 
@@ -48,6 +52,7 @@ impl std::fmt::Display for FsError {
             FsError::ReadOnly => f.write_str("par somente leitura"),
             FsError::InvalidName(m) => write!(f, "nome inválido: {m}"),
             FsError::Unavailable(m) => write!(f, "conteúdo indisponível: {m}"),
+            FsError::Denied => f.write_str("leitor em segundo plano não baixa arquivos"),
             FsError::Other(e) => write!(f, "{e:#}"),
         }
     }
@@ -226,9 +231,7 @@ impl OnDemandPair {
             return Err(FsError::IsDir);
         }
         if !allow_download && !n.native && !self.cache.is_fresh(&n)? {
-            return Err(FsError::Unavailable(
-                "leitor em segundo plano não baixa arquivos".into(),
-            ));
+            return Err(FsError::Denied);
         }
         let p = self.hydrate_reporting(&n).await?;
         if !n.native {

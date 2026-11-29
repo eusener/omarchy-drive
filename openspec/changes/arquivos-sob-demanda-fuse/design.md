@@ -136,21 +136,34 @@ montar.
 
 ### 10. Opções de montagem
 
-A montagem usa `fsname=omarchy-drive:<par>`, `subtype=omarchy-drive`, `default_permissions` e
+A montagem usa `fsname=omarchy-drive:<par>`, `subtype=sshfs`, `default_permissions` e
 `noatime`, com dono igual ao usuário do daemon, pastas `0755` e arquivos `0644`, e `ro` quando o
 par é `download_only`. O `statfs` informa a cota do provedor, para os gerenciadores de arquivos
 mostrarem o espaço livre real do drive.
+
+O subtype `sshfs` foi uma correção da validação (tarefa 7.3). Com `subtype=omarchy-drive` o GIO
+tratava a montagem como local, e o Nautilus, que gera as miniaturas no próprio processo, baixava
+todas as imagens de uma pasta ao abri-la. O GIO só reconhece montagens remotas por uma lista fixa de
+tipos (`fuse.sshfs`, `nfs4`, `cifs`…), sem um tipo genérico para FUSE de nuvem. Como `fuse.sshfs`, a
+montagem é remota para o GIO: com miniaturas "só locais" (o padrão), o Nautilus não as gera ali. O
+efeito colateral é cosmético: o `mount` mostra `type fuse.sshfs`, com a origem
+`omarchy-drive:<par>`. Bloquear o processo `nautilus` foi descartado porque impediria copiar
+arquivos para fora da montagem pelo próprio Nautilus.
 
 ### 11. Leitores em segundo plano
 
 Gerar miniaturas (`gnome-thumbnail-factory`, `ffmpegthumbnailer`, `totem-video-thumbnailer`) e
 indexar (`localsearch`/`tracker-miner-fs`) abriria arquivos e disparariam downloads em massa.
 O FUSE recebe o `pid` de cada requisição. Um `open` de arquivo fora do cache feito por um
-processo da lista `ondemand_background_readers` (com padrão embutido) responde `EIO` sem baixar
-nada. Arquivos em cache continuam legíveis para esses processos.
+processo da lista `ondemand_background_readers` (com padrão embutido) responde `EACCES` sem
+baixar nada. Arquivos em cache continuam legíveis para esses processos. A recusa é "permissão
+negada" e não erro de E/S porque é isso que ela significa, e programas tratam melhor; na validação,
+o extrator do localsearch terminou com segfault ao ler o arquivo recusado, mas ele faz o mesmo com
+qualquer arquivo local ilegível (`chmod 000`), então o defeito é dele.
 
-- *Alternativa: depender de o Nautilus tratar FUSE como remoto.* Esse comportamento varia de
-  versão para versão e não cobre os indexadores.
+- *Complemento, e não alternativa: a montagem ser remota para o GIO* (Decisão 10). Só a lista de
+  processos não bastou: o Nautilus 51 gera miniaturas no próprio processo, que não pode ser
+  bloqueado sem impedir cópias. As duas medidas juntas cobrem miniaturas e indexadores.
 
 ### 12. Status sem trocar a versão
 

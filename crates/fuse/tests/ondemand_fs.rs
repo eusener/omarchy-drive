@@ -333,7 +333,7 @@ fn leitor_em_segundo_plano_nao_baixa() {
     e.rt.block_on(e.pair.open_read(ino, true)).unwrap();
 
     let err = std::fs::read(e.p("foto.jpg")).unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    assert_eq!(err.raw_os_error(), Some(libc::EACCES));
     let mut s = String::new();
     std::fs::File::open(e.p("em-cache.jpg"))
         .unwrap()
