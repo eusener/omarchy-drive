@@ -11,7 +11,9 @@ use omarchy_drive_core::hash::hash_bytes;
 use omarchy_drive_core::http::{self, HttpError};
 use omarchy_drive_core::oauth::{OAuthEndpoints, TokenManager};
 use omarchy_drive_core::provider::ListProgress;
-use omarchy_drive_core::{ChangeBatch, HashKind, Provider, Quota, RemoteItem, shortcut};
+use omarchy_drive_core::{
+    ChangeBatch, FileVersion, HashKind, Provider, Quota, RemoteItem, shortcut,
+};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -158,6 +160,45 @@ fn map_file(f: DriveFile) -> RemoteItem {
     }
 }
 
+/// Revisões das páginas da API (ordem crescente) para versões, da mais
+/// recente para a mais antiga, até 100; a última da API é a atual.
+pub fn map_revisions(pages: &[serde_json::Value]) -> Vec<FileVersion> {
+    let mut all: Vec<FileVersion> = pages
+        .iter()
+        .flat_map(|p| p["revisions"].as_array().cloned().unwrap_or_default())
+        .filter_map(|r| {
+            let id = r["id"].as_str()?.to_string();
+            let user = &r["lastModifyingUser"];
+            Some(FileVersion {
+                id,
+                modified_ms: parse_mtime(r["modifiedTime"].as_str()),
+                size: r["size"].as_str().and_then(|s| s.parse().ok()),
+                hash: r["md5Checksum"].as_str().map(str::to_string),
+                author: user["displayName"]
+                    .as_str()
+                    .or(user["emailAddress"].as_str())
+                    .map(str::to_string),
+                current: false,
+            })
+        })
+        .collect();
+    if let Some(last) = all.last_mut() {
+        last.current = true;
+    }
+    all.reverse();
+    all.truncate(100);
+    all
+}
+
+/// Link do item na interface web do Drive, derivado do id (sem rede).
+pub fn drive_web_link(item: &RemoteItem) -> String {
+    if item.is_dir {
+        format!("https://drive.google.com/drive/folders/{}", item.id)
+    } else {
+        format!("https://drive.google.com/file/d/{}/view", item.id)
+    }
+}
+
 fn parse_mtime(t: Option<&str>) -> i64 {
     t.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
         .map(|t| t.timestamp_millis())
@@ -210,6 +251,8 @@ pub struct GDrive {
     /// Cliente sem redirecionamento: o 308 do upload resumível não é redirect.
     upload_http: reqwest::Client,
     root_id: tokio::sync::OnceCell<String>,
+    /// Onde ficam os temporários da restauração de versões.
+    tmp_dir: std::path::PathBuf,
 }
 
 enum UploadStep {
@@ -229,7 +272,14 @@ impl GDrive {
             http: reqwest::Client::new(),
             upload_http,
             root_id: tokio::sync::OnceCell::new(),
+            tmp_dir: std::env::temp_dir(),
         }
+    }
+
+    /// Diretório dos temporários de restauração (padrão: o do sistema).
+    pub fn with_tmp_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.tmp_dir = dir;
+        self
     }
 
     /// E-mail da conta autorizada.
@@ -251,6 +301,29 @@ impl GDrive {
         })
         .await?;
         Ok(r.json().await?)
+    }
+
+    /// Todas as revisões guardadas, da mais recente para a mais antiga.
+    async fn list_revisions(&self, id: &str) -> Result<Vec<FileVersion>> {
+        let fields = "nextPageToken,revisions(id,modifiedTime,size,md5Checksum,lastModifyingUser(displayName,emailAddress))";
+        let mut pages = Vec::new();
+        let mut page: Option<String> = None;
+        loop {
+            let mut q = vec![("fields", fields), ("pageSize", "200")];
+            if let Some(p) = &page {
+                q.push(("pageToken", p.as_str()));
+            }
+            let l: serde_json::Value = self
+                .get_json(&format!("{API}/files/{id}/revisions"), &q)
+                .await?;
+            let next = l["nextPageToken"].as_str().map(str::to_string);
+            pages.push(l);
+            match next {
+                Some(n) => page = Some(n),
+                None => break,
+            }
+        }
+        Ok(map_revisions(&pages))
     }
 
     async fn get_file(&self, id: &str) -> Result<RemoteItem> {
@@ -690,6 +763,79 @@ impl Provider for GDrive {
         }
     }
 
+    async fn versions(&self, item: &RemoteItem) -> Result<Vec<FileVersion>> {
+        self.list_revisions(&item.id).await
+    }
+
+    async fn download_version(
+        &self,
+        item: &RemoteItem,
+        version_id: &str,
+        dest: &Path,
+    ) -> Result<()> {
+        let url = format!("{API}/files/{}/revisions/{version_id}", item.id);
+        let resp = http::send(&self.tokens, || {
+            self.http
+                .get(&url)
+                .query(&[("alt", "media"), ("supportsAllDrives", "true")])
+        })
+        .await?;
+        let mut file = tokio::fs::File::create(dest).await?;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            file.write_all(&chunk?).await?;
+        }
+        file.flush().await?;
+        file.sync_all().await?;
+        Ok(())
+    }
+
+    /// O Drive não tem "restaurar": o conteúdo da revisão é baixado e enviado
+    /// de novo ao mesmo arquivo, criando uma revisão nova (o histórico fica).
+    async fn restore_version(&self, item: &RemoteItem, version_id: &str) -> Result<RemoteItem> {
+        let v = self
+            .list_revisions(&item.id)
+            .await?
+            .into_iter()
+            .find(|v| v.id == version_id)
+            .context("versão não encontrada")?;
+        if let Some(size) = v.size {
+            std::fs::create_dir_all(&self.tmp_dir)?;
+            let free = omarchy_drive_core::convert::free_space(&self.tmp_dir).unwrap_or(u64::MAX);
+            if free < size {
+                bail!("espaço insuficiente para restaurar ({size} bytes; livres {free})");
+            }
+        }
+        let cur = self.get_file(&item.id).await?;
+        let parent = cur.parent_id.clone().context("arquivo sem pasta pai")?;
+        omarchy_drive_core::fsutil::with_temp_file(&self.tmp_dir, |tmp| async move {
+            self.download_version(item, version_id, &tmp).await?;
+            if let Some(expected) = &v.hash {
+                let t = tmp.clone();
+                let got = tokio::task::spawn_blocking(move || {
+                    omarchy_drive_core::hash::hash_file(HashKind::Md5, &t)
+                })
+                .await??;
+                if &got != expected {
+                    bail!("conteúdo da versão não confere com o hash do Drive");
+                }
+            }
+            self.upload(
+                &parent,
+                &cur.name,
+                &tmp,
+                chrono::Utc::now().timestamp_millis(),
+                Some(&item.id),
+            )
+            .await
+        })
+        .await
+    }
+
+    async fn web_link(&self, item: &RemoteItem) -> Result<String> {
+        Ok(drive_web_link(item))
+    }
+
     async fn quota(&self) -> Result<Quota> {
         let a: About = self
             .get_json(
@@ -708,6 +854,65 @@ impl Provider for GDrive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revisoes_viram_versoes_da_mais_recente_para_a_mais_antiga() {
+        let pages = vec![
+            serde_json::json!({ "nextPageToken": "p2", "revisions": [
+                { "id": "r1", "modifiedTime": "2026-11-10T14:30:00.000Z", "size": "10",
+                  "md5Checksum": "aaa", "lastModifyingUser": { "displayName": "Eu" } },
+                { "id": "r2", "modifiedTime": "2026-11-11T09:00:00.000Z", "size": "12" }
+            ]}),
+            serde_json::json!({ "revisions": [
+                { "id": "r3", "modifiedTime": "2026-11-12T08:00:00.000Z",
+                  "lastModifyingUser": { "emailAddress": "x@y.z" } }
+            ]}),
+        ];
+        let v = map_revisions(&pages);
+        let ids: Vec<&str> = v.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, vec!["r3", "r2", "r1"]);
+        assert!(v[0].current && !v[1].current && !v[2].current);
+        assert_eq!(
+            (v[0].size, v[0].hash.as_deref()),
+            (None, None),
+            "atual pode vir sem tamanho e md5"
+        );
+        assert_eq!(v[0].author.as_deref(), Some("x@y.z"));
+        assert_eq!(
+            (v[2].size, v[2].hash.as_deref(), v[2].author.as_deref()),
+            (Some(10), Some("aaa"), Some("Eu"))
+        );
+        assert!(v[0].modified_ms > v[2].modified_ms);
+        let muitas: Vec<serde_json::Value> = vec![serde_json::json!({ "revisions":
+            (0..150).map(|i| serde_json::json!({ "id": format!("r{i}"), "modifiedTime": "2026-01-01T00:00:00Z" })).collect::<Vec<_>>() })];
+        let v = map_revisions(&muitas);
+        assert_eq!(v.len(), 100);
+        assert_eq!(v[0].id, "r149", "fica com as mais recentes");
+    }
+
+    #[test]
+    fn link_deterministico_de_arquivo_e_pasta() {
+        let mut it = RemoteItem {
+            id: "abc123".into(),
+            parent_id: None,
+            name: "x".into(),
+            is_dir: false,
+            size: 0,
+            mtime_ms: 0,
+            rev: "1".into(),
+            hash: None,
+            native: false,
+        };
+        assert_eq!(
+            drive_web_link(&it),
+            "https://drive.google.com/file/d/abc123/view"
+        );
+        it.is_dir = true;
+        assert_eq!(
+            drive_web_link(&it),
+            "https://drive.google.com/drive/folders/abc123"
+        );
+    }
 
     fn parse(v: serde_json::Value) -> RemoteItem {
         map_file(serde_json::from_value(v).unwrap())

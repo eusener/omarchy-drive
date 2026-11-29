@@ -1,0 +1,23 @@
+{
+  "@odata.context": "{GRAPH}/$metadata#drives('d1')/items('A1')/versions",
+  "value": [
+    {
+      "id": "3.0",
+      "lastModifiedDateTime": "2026-11-12T08:00:00Z",
+      "size": 31,
+      "lastModifiedBy": { "user": { "email": "eu@example.com", "displayName": "Eu Mesmo" } }
+    },
+    {
+      "id": "2.0",
+      "lastModifiedDateTime": "2026-11-11T09:00:00Z",
+      "size": 27,
+      "lastModifiedBy": { "user": { "displayName": "Eu Mesmo" } }
+    },
+    {
+      "id": "1.0",
+      "lastModifiedDateTime": "2026-11-10T14:30:00Z",
+      "size": 12,
+      "lastModifiedBy": { "application": { "displayName": "OneDrive" } }
+    }
+  ]
+}

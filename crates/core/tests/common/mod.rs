@@ -11,13 +11,17 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use omarchy_drive_core::hash::hash_bytes;
 use omarchy_drive_core::oauth::AuthError;
-use omarchy_drive_core::{ChangeBatch, HashKind, Provider, Quota, RemoteItem, shortcut};
+use omarchy_drive_core::{
+    ChangeBatch, FileVersion, HashKind, Provider, Quota, RemoteItem, shortcut,
+};
 
 #[derive(Default)]
 pub struct Inner {
     pub items: HashMap<String, (RemoteItem, Vec<u8>)>,
     pub log: Vec<String>,
     pub next_id: u64,
+    /// Versões anteriores de cada item: (revisão, mtime, conteúdo).
+    pub history: HashMap<String, Vec<(String, i64, Vec<u8>)>>,
 }
 
 #[derive(Default)]
@@ -48,6 +52,8 @@ pub struct MemProvider {
     pub refuse_upload: Mutex<Option<String>>,
     /// Itens mandados para a lixeira.
     pub trashed: AtomicUsize,
+    /// Restaurações falham depois de ler a versão (falha no meio).
+    pub fail_restore: std::sync::atomic::AtomicBool,
     /// Listagem completa em páginas deste tamanho (0 = tudo de uma vez).
     pub list_page: AtomicUsize,
 }
@@ -129,6 +135,14 @@ impl MemProvider {
         item
     }
 
+    /// Guarda o conteúdo atual no histórico antes de uma escrita por cima.
+    pub fn archive_version(inner: &mut Inner, id: &str) {
+        if let Some((it, d)) = inner.items.get(id) {
+            let entry = (it.rev.clone(), it.mtime_ms, d.clone());
+            inner.history.entry(id.to_string()).or_default().push(entry);
+        }
+    }
+
     /// Simula outro dispositivo gravando um arquivo no drive.
     pub fn remote_write(&self, path: &str, data: &[u8]) {
         let mut g = self.inner.lock().unwrap();
@@ -139,6 +153,7 @@ impl MemProvider {
             let last = i == segs.len() - 1;
             match Self::find(&g, &partial) {
                 Some(id) if last => {
+                    Self::archive_version(&mut g, &id);
                     let (it, d) = g.items.get_mut(&id).unwrap();
                     *d = data.to_vec();
                     it.size = data.len() as u64;
@@ -317,6 +332,7 @@ impl Provider for MemProvider {
         let mut g = self.inner.lock().unwrap();
         let item = match existing {
             Some(id) => {
+                Self::archive_version(&mut g, id);
                 let (it, d) = g.items.get_mut(id).unwrap();
                 *d = data.clone();
                 it.size = data.len() as u64;
@@ -386,6 +402,85 @@ impl Provider for MemProvider {
             used: 0,
             total: None,
         })
+    }
+    async fn versions(&self, item: &RemoteItem) -> Result<Vec<FileVersion>> {
+        self.check_online()?;
+        let g = self.inner.lock().unwrap();
+        let (cur, data) = g
+            .items
+            .get(&item.id)
+            .ok_or_else(|| anyhow::anyhow!("404"))?;
+        let mut out = vec![FileVersion {
+            id: cur.rev.clone(),
+            modified_ms: cur.mtime_ms,
+            size: Some(data.len() as u64),
+            hash: Some(hash_bytes(HashKind::Md5, data)),
+            author: Some("teste".into()),
+            current: true,
+        }];
+        for (rev, mtime, d) in g.history.get(&item.id).into_iter().flatten().rev() {
+            out.push(FileVersion {
+                id: rev.clone(),
+                modified_ms: *mtime,
+                size: Some(d.len() as u64),
+                hash: Some(hash_bytes(HashKind::Md5, d)),
+                author: None,
+                current: false,
+            });
+        }
+        Ok(out)
+    }
+    async fn download_version(
+        &self,
+        item: &RemoteItem,
+        version_id: &str,
+        dest: &Path,
+    ) -> Result<()> {
+        self.check_online()?;
+        let data = {
+            let g = self.inner.lock().unwrap();
+            let (cur, d) = g
+                .items
+                .get(&item.id)
+                .ok_or_else(|| anyhow::anyhow!("404"))?;
+            if cur.rev == version_id {
+                d.clone()
+            } else {
+                g.history
+                    .get(&item.id)
+                    .and_then(|h| h.iter().find(|(r, _, _)| r == version_id))
+                    .map(|(_, _, d)| d.clone())
+                    .ok_or_else(|| anyhow::anyhow!("HTTP 404 Not Found: versão não encontrada"))?
+            }
+        };
+        std::fs::write(dest, data)?;
+        Ok(())
+    }
+    async fn restore_version(&self, item: &RemoteItem, version_id: &str) -> Result<RemoteItem> {
+        self.check_online()?;
+        let tmp = tempfile::NamedTempFile::new()?;
+        self.download_version(item, version_id, tmp.path()).await?;
+        if self.fail_restore.load(Ordering::SeqCst) {
+            bail!("error sending request: falha simulada no meio da restauração");
+        }
+        let data = std::fs::read(tmp.path())?;
+        let mut g = self.inner.lock().unwrap();
+        Self::archive_version(&mut g, &item.id);
+        let (it, d) = g
+            .items
+            .get_mut(&item.id)
+            .ok_or_else(|| anyhow::anyhow!("404"))?;
+        *d = data.clone();
+        it.size = data.len() as u64;
+        it.hash = Some(hash_bytes(HashKind::Md5, &data));
+        it.rev = (it.rev.parse::<u64>().unwrap() + 1).to_string();
+        it.mtime_ms += 1000;
+        let it = it.clone();
+        Self::touch(&mut g, &item.id);
+        Ok(it)
+    }
+    async fn web_link(&self, item: &RemoteItem) -> Result<String> {
+        Ok(format!("https://mem.example/item/{}", item.id))
     }
     fn validate_name(&self, path: &str) -> std::result::Result<(), String> {
         if self.strict_names.load(Ordering::SeqCst) && path.contains(':') {

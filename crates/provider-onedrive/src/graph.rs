@@ -114,6 +114,38 @@ impl DriveItem {
     }
 }
 
+/// Resposta de `items/{id}/versions` para versões (o Graph já entrega da
+/// mais recente para a mais antiga; a primeira é a atual), até 100.
+pub fn map_versions(v: &serde_json::Value) -> Vec<omarchy_drive_core::FileVersion> {
+    let mut out: Vec<omarchy_drive_core::FileVersion> = v["value"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|x| {
+            Some(omarchy_drive_core::FileVersion {
+                id: x["id"].as_str()?.to_string(),
+                modified_ms: x["lastModifiedDateTime"]
+                    .as_str()
+                    .and_then(parse_time_ms)
+                    .unwrap_or(0),
+                size: x["size"].as_u64(),
+                hash: None,
+                author: x["lastModifiedBy"]["user"]["displayName"]
+                    .as_str()
+                    .or(x["lastModifiedBy"]["user"]["email"].as_str())
+                    .map(str::to_string),
+                current: false,
+            })
+        })
+        .collect();
+    if let Some(first) = out.first_mut() {
+        first.current = true;
+    }
+    out.truncate(100);
+    out
+}
+
 pub fn parse_time_ms(s: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(s)
         .ok()

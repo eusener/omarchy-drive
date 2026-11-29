@@ -15,7 +15,7 @@ use futures::{StreamExt, TryStreamExt};
 use omarchy_drive_core::http::{self, HttpError};
 use omarchy_drive_core::oauth::{OAuthEndpoints, TokenManager};
 use omarchy_drive_core::provider::ListProgress;
-use omarchy_drive_core::{ChangeBatch, HashKind, Provider, Quota, RemoteItem};
+use omarchy_drive_core::{ChangeBatch, FileVersion, HashKind, Provider, Quota, RemoteItem};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE};
 use serde::Deserialize;
@@ -32,8 +32,6 @@ use graph::{
 
 const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 
-/// Até este tamanho usa upload simples (`PUT .../content`).
-const SIMPLE_UPLOAD_MAX: u64 = 4 * 1024 * 1024;
 /// Tamanho dos pedaços da sessão de upload (múltiplo de 320 KiB).
 const CHUNK: u64 = 10 * 1024 * 1024;
 const _: () = assert!(CHUNK.is_multiple_of(320 * 1024));
@@ -187,22 +185,13 @@ impl OneDrive {
         }
     }
 
-    async fn patch_mtime(&self, id: &str, mtime_ms: i64) -> Result<RemoteItem> {
-        let base = &self.base;
-        let body =
-            json!({ "fileSystemInfo": { "lastModifiedDateTime": format_time_ms(mtime_ms) } });
-        let url = format!("{base}/items/{id}");
-        let r = http::send(&self.tokens, || self.http.patch(&url).json(&body)).await?;
-        let it: DriveItem = r.json().await?;
-        to_remote(&it)
-    }
-
+    /// `PUT` do conteúdo inteiro (só arquivos vazios). Sem ajuste de data
+    /// depois: um `PATCH` criaria uma segunda versão.
     async fn upload_simple(
         &self,
         parent_id: &str,
         name: &str,
         src: &Path,
-        mtime_ms: i64,
         existing_id: Option<&str>,
     ) -> Result<RemoteItem> {
         let base = &self.base;
@@ -222,7 +211,7 @@ impl OneDrive {
         })
         .await?;
         let it: DriveItem = r.json().await?;
-        self.patch_mtime(&it.id, mtime_ms).await
+        to_remote(&it)
     }
 
     async fn upload_session(
@@ -265,10 +254,10 @@ impl OneDrive {
                 return Err(e);
             }
         };
-        // Garante a data de modificação caso o servidor tenha ignorado o
-        // `fileSystemInfo` da sessão.
+        // Sem `PATCH` de data se o servidor não a aplicou: ele criaria outra
+        // versão. O sync compara por hash; a data remota só afeta a exibição.
         if item.mtime_ms / 1000 != mtime_ms / 1000 {
-            return self.patch_mtime(&item.id, mtime_ms).await;
+            tracing::debug!(id = %item.id, "o OneDrive não aplicou a data do envio");
         }
         Ok(item)
     }
@@ -511,10 +500,12 @@ impl Provider for OneDrive {
         mtime_ms: i64,
         existing_id: Option<&str>,
     ) -> Result<RemoteItem> {
+        // Um envio, uma versão: com conteúdo, sempre pela sessão de upload, que
+        // aplica a data no próprio envio (o `PUT` seguido de `PATCH` da data
+        // gerava duas versões). Vazio não cabe numa sessão: `PUT` simples.
         let size = tokio::fs::metadata(src).await?.len();
-        if size <= SIMPLE_UPLOAD_MAX {
-            self.upload_simple(parent_id, name, src, mtime_ms, existing_id)
-                .await
+        if size == 0 {
+            self.upload_simple(parent_id, name, src, existing_id).await
         } else {
             self.upload_session(parent_id, name, src, size, mtime_ms, existing_id)
                 .await
@@ -558,6 +549,72 @@ impl Provider for OneDrive {
             Err(e) if http::status_of(&e) == Some(StatusCode::NOT_FOUND) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    async fn versions(&self, item: &RemoteItem) -> Result<Vec<FileVersion>> {
+        let base = &self.base;
+        let v: Value = self
+            .get_json(&format!("{base}/items/{}/versions?$top=100", item.id))
+            .await?;
+        Ok(graph::map_versions(&v))
+    }
+
+    async fn download_version(
+        &self,
+        item: &RemoteItem,
+        version_id: &str,
+        dest: &Path,
+    ) -> Result<()> {
+        let base = &self.base;
+        // O Graph não serve o conteúdo da versão atual por `versions/{id}`:
+        // a atual é o próprio arquivo.
+        let current = self
+            .versions(item)
+            .await?
+            .into_iter()
+            .find(|v| v.id == version_id)
+            .context("versão não encontrada")?
+            .current;
+        let url = if current {
+            format!("{base}/items/{}/content", item.id)
+        } else {
+            format!("{base}/items/{}/versions/{version_id}/content", item.id)
+        };
+        // Como no download normal: 302 para outro host, sem o token.
+        let r = http::send(&self.tokens, || self.http.get(&url)).await?;
+        let mut file = tokio::fs::File::create(dest).await?;
+        let mut stream = r.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            file.write_all(&chunk?).await?;
+        }
+        file.flush().await?;
+        file.sync_all().await?;
+        Ok(())
+    }
+
+    async fn restore_version(&self, item: &RemoteItem, version_id: &str) -> Result<RemoteItem> {
+        let base = &self.base;
+        let url = format!(
+            "{base}/items/{}/versions/{version_id}/restoreVersion",
+            item.id
+        );
+        http::send(&self.tokens, || {
+            self.http.post(&url).header("Content-Length", "0")
+        })
+        .await?;
+        self.get_item(&format!("{base}/items/{}?$select={SELECT}", item.id))
+            .await
+    }
+
+    async fn web_link(&self, item: &RemoteItem) -> Result<String> {
+        let base = &self.base;
+        let v: Value = self
+            .get_json(&format!("{base}/items/{}?$select=webUrl", item.id))
+            .await?;
+        v["webUrl"]
+            .as_str()
+            .map(str::to_string)
+            .context("o Graph não devolveu o link do item")
     }
 
     fn validate_name(&self, path: &str) -> std::result::Result<(), String> {

@@ -33,6 +33,36 @@ pub struct RemoteItem {
     pub native: bool,
 }
 
+/// Uma versão guardada pelo provedor para um arquivo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileVersion {
+    /// Identificador opaco do provedor (revisão do Drive, versão do Graph).
+    pub id: String,
+    /// Modificação em milissegundos desde a época Unix.
+    pub modified_ms: i64,
+    pub size: Option<u64>,
+    pub hash: Option<String>,
+    /// Quem alterou, quando o provedor informa.
+    pub author: Option<String>,
+    /// É a versão atual do arquivo.
+    pub current: bool,
+}
+
+/// Aceita só ids de versão no formato que os provedores usam (até 200
+/// caracteres de `[A-Za-z0-9._=!-]`): o id chega pela CLI e pelo painel.
+pub fn validate_version_id(id: &str) -> Result<(), String> {
+    let ok = !id.is_empty()
+        && id.len() <= 200
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._=!-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("identificador de versão inválido: {id:?}"))
+    }
+}
+
 /// Item remoto resolvido para um caminho dentro da raiz do par.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteEntry {

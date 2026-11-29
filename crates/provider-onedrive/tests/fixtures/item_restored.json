@@ -1,0 +1,11 @@
+{
+  "id": "A1",
+  "name": "relatório final.txt",
+  "size": 12,
+  "eTag": "\"{A1},9\"",
+  "cTag": "\"c:{A1},9\"",
+  "webUrl": "https://onedrive.live.com/?id=A1",
+  "file": { "mimeType": "text/plain", "hashes": { "quickXorHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAA=" } },
+  "parentReference": { "driveId": "d1", "driveType": "personal", "id": "F1" },
+  "fileSystemInfo": { "lastModifiedDateTime": "2026-11-13T10:00:00Z" }
+}

@@ -4,7 +4,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{HashKind, RemoteItem};
+use crate::model::{FileVersion, HashKind, RemoteItem};
 
 /// Lote de mudanças vindo da API incremental do provedor
 /// (Drive `changes.list` / Graph `delta`).
@@ -88,6 +88,24 @@ pub trait Provider: Send + Sync {
     async fn trash(&self, id: &str) -> Result<()>;
 
     async fn quota(&self) -> Result<Quota>;
+
+    /// Versões guardadas de um arquivo, da mais recente para a mais antiga,
+    /// com a atual marcada.
+    async fn versions(&self, item: &RemoteItem) -> Result<Vec<FileVersion>>;
+
+    /// Baixa o conteúdo de uma versão para `dest`.
+    async fn download_version(
+        &self,
+        item: &RemoteItem,
+        version_id: &str,
+        dest: &Path,
+    ) -> Result<()>;
+
+    /// Torna o conteúdo de uma versão a versão atual, sem apagar o histórico.
+    async fn restore_version(&self, item: &RemoteItem, version_id: &str) -> Result<RemoteItem>;
+
+    /// Link do item na interface web do provedor (sem alterar permissões).
+    async fn web_link(&self, item: &RemoteItem) -> Result<String>;
 
     /// Confere se o provedor aceita o caminho (relativo à raiz do drive).
     /// `Err` traz o motivo; o planejador não envia o item e mostra um aviso.

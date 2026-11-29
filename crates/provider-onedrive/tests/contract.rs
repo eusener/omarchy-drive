@@ -505,3 +505,181 @@ async fn quickxor_do_arquivo_vazio() {
         "AAAAAAAAAAAAAAAAAAAAAAAAAAA="
     );
 }
+
+// ---------------------------------------------------------------------------
+// versões e link
+// ---------------------------------------------------------------------------
+
+fn item_a1() -> omarchy_drive_core::RemoteItem {
+    omarchy_drive_core::RemoteItem {
+        id: "A1".into(),
+        parent_id: Some("F1".into()),
+        name: "relatório final.txt".into(),
+        is_dir: false,
+        size: 31,
+        mtime_ms: 0,
+        rev: "8".into(),
+        hash: None,
+        native: false,
+    }
+}
+
+#[tokio::test]
+async fn versoes_conteudo_antigo_restaurar_e_link() {
+    let antigo = b"versao antiga".to_vec();
+    let cdn = serve(Arc::new(move |_: &Req| Resp {
+        status: 200,
+        headers: vec![],
+        body: antigo.clone(),
+    }))
+    .await;
+    let cdn_url = cdn.url.clone();
+    let graph_url = Arc::new(Mutex::new(String::new()));
+    let g = graph_url.clone();
+    let fake = serve(Arc::new(move |r: &Req| {
+        let t = r.target.as_str();
+        if r.method == "GET" && t.contains("/items/A1/versions?") {
+            json_resp(200, fixture("versions.json", &g.lock().unwrap(), ""))
+        } else if r.method == "GET" && t.ends_with("/items/A1/versions/1.0/content") {
+            Resp {
+                status: 302,
+                headers: vec![("Location".into(), format!("{cdn_url}/v1?tempauth=x"))],
+                body: vec![],
+            }
+        } else if r.method == "POST" && t.ends_with("/items/A1/versions/1.0/restoreVersion") {
+            Resp {
+                status: 204,
+                headers: vec![],
+                body: vec![],
+            }
+        } else if r.method == "GET" && t.contains("/items/A1?") {
+            json_resp(200, fixture("item_restored.json", &g.lock().unwrap(), ""))
+        } else {
+            json_resp(404, "{}")
+        }
+    }))
+    .await;
+    *graph_url.lock().unwrap() = graph_base(&fake);
+    let od = provider(&fake.url);
+    let a1 = item_a1();
+
+    let vs = od.versions(&a1).await.unwrap();
+    let ids: Vec<&str> = vs.iter().map(|v| v.id.as_str()).collect();
+    assert_eq!(ids, vec!["3.0", "2.0", "1.0"]);
+    assert!(vs[0].current && !vs[2].current);
+    assert_eq!(
+        (vs[2].size, vs[1].author.as_deref()),
+        (Some(12), Some("Eu Mesmo"))
+    );
+    assert!(
+        vs.iter().all(|v| v.hash.is_none()),
+        "o Graph não informa hash das versões"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("v1");
+    od.download_version(&a1, "1.0", &dest).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"versao antiga");
+    assert!(cdn.requests()[0].header("authorization").is_none());
+
+    let novo = od.restore_version(&a1, "1.0").await.unwrap();
+    assert_eq!(novo.size, 12);
+    assert!(
+        fake.requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.target.ends_with("/restoreVersion"))
+    );
+
+    assert_eq!(
+        od.web_link(&a1).await.unwrap(),
+        "https://onedrive.live.com/?id=A1"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// um envio, uma versão
+// ---------------------------------------------------------------------------
+
+fn item_json(id: &str, name: &str, size: usize) -> String {
+    format!(
+        r#"{{"id":"{id}","name":"{name}","size":{size},"cTag":"\"c:{{{id}}},1\"",
+            "file":{{"mimeType":"application/octet-stream","hashes":{{"quickXorHash":"AAAAAAAAAAAAAAAAAAAAAAAAAAA="}}}},
+            "parentReference":{{"id":"F1"}},
+            "fileSystemInfo":{{"lastModifiedDateTime":"2026-01-02T03:04:05Z"}}}}"#
+    )
+}
+
+#[tokio::test]
+async fn arquivo_pequeno_vai_pela_sessao_com_a_data_e_sem_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("pequeno.bin");
+    std::fs::write(&src, vec![7u8; 2048]).unwrap();
+    let raw = serve(Arc::new(|r: &Req| {
+        assert_eq!(
+            r.header("content-range"),
+            Some("bytes 0-2047/2048"),
+            "um único bloco"
+        );
+        json_resp(201, item_json("P1", "pequeno.bin", 2048))
+    }))
+    .await;
+    let raw_url = raw.url.clone();
+    let fake = serve(Arc::new(move |r: &Req| {
+        if r.method == "POST" && r.target.contains("/createUploadSession") {
+            let body = String::from_utf8_lossy(&r.body).to_string();
+            assert!(
+                body.contains("fileSystemInfo") && body.contains("lastModifiedDateTime"),
+                "{body}"
+            );
+            json_resp(200, fixture("upload_session.json", "", &raw_url))
+        } else {
+            json_resp(404, "{}")
+        }
+    }))
+    .await;
+    let od = provider(&fake.url);
+    let it = od
+        .upload("F1", "pequeno.bin", &src, 1_767_323_045_000, None)
+        .await
+        .unwrap();
+    assert_eq!(it.size, 2048);
+    let reqs = fake.requests();
+    assert!(
+        !reqs.iter().any(|r| r.method == "PATCH"),
+        "nenhum PATCH de data"
+    );
+    assert!(
+        !reqs.iter().any(|r| r.method == "PUT"),
+        "nada de PUT simples para arquivo com conteúdo"
+    );
+    assert_eq!(raw.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn arquivo_vazio_vai_por_put_sem_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("vazio.txt");
+    std::fs::write(&src, b"").unwrap();
+    let fake = serve(Arc::new(|r: &Req| {
+        if r.method == "PUT" && r.target.contains("vazio.txt:/content") {
+            assert!(r.body.is_empty());
+            json_resp(201, item_json("V1", "vazio.txt", 0))
+        } else {
+            json_resp(404, "{}")
+        }
+    }))
+    .await;
+    let od = provider(&fake.url);
+    let it = od
+        .upload("F1", "vazio.txt", &src, 1_767_323_045_000, None)
+        .await
+        .unwrap();
+    assert_eq!(it.size, 0);
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 1, "só o PUT: {reqs:?}");
+    assert!(
+        !reqs
+            .iter()
+            .any(|r| r.method == "PATCH" || r.target.contains("createUploadSession"))
+    );
+}

@@ -119,7 +119,13 @@ pub fn build(
     let ep = endpoints(account.provider, &client_for_account(cfg, account)?);
     let tokens = TokenManager::new(ep, store.clone(), account.name.clone());
     Ok(match account.provider {
-        ProviderKind::Gdrive => Arc::new(omarchy_drive_gdrive::GDrive::new(tokens)),
+        ProviderKind::Gdrive => {
+            let mut g = omarchy_drive_gdrive::GDrive::new(tokens);
+            if let Ok(d) = omarchy_drive_core::config::Dirs::get() {
+                g = g.with_tmp_dir(d.state.join("tmp"));
+            }
+            Arc::new(g)
+        }
         ProviderKind::Onedrive => Arc::new(omarchy_drive_onedrive::OneDrive::new(tokens)),
     })
 }

@@ -4,6 +4,7 @@
 pub mod config;
 pub mod convert;
 pub mod engine;
+pub mod fsutil;
 pub mod hash;
 pub mod http;
 pub mod ignore;
