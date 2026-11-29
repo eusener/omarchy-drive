@@ -170,7 +170,6 @@ Column {
       onClicked: card.ctx.run(["open", card.pair.name])
     }
     PanelActionButton {
-      visible: card.onDemand
       iconText: "\u{F0C7E}"
       tooltipText: card.ctx.tr.t("files")
       foreground: card.ctx.foreground

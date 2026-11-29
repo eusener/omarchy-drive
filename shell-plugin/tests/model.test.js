@@ -4,7 +4,7 @@ const path = require("path")
 const assert = require("assert")
 const src = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(".pragma library", "")
 const M = {}
-new Function("M", src + "\nM.parse=parse;M.parseListing=parseListing;M.parseEstimate=parseEstimate;M.defaultPair=defaultPair;M.joinPath=joinPath;M.stateGlyph=stateGlyph;")(M)
+new Function("M", src + "\nM.parse=parse;M.parseListing=parseListing;M.parseEstimate=parseEstimate;M.defaultPair=defaultPair;M.joinPath=joinPath;M.stateGlyph=stateGlyph;M.parseVersions=parseVersions;")(M)
 
 let n = 0
 function t(name, f) { f(); n++; console.log("ok -", name) }
@@ -71,6 +71,46 @@ t("par padrão com modo escolhido", () => {
   assert.strictEqual(od.local, "~/GoogleDrive-eusener")
   assert.ok(M.defaultPair({ name: "x", provider: "onedrive" }, []).onDemand, "OneDrive: sob demanda por padrão")
   assert.ok(!M.defaultPair({ name: "x", provider: "onedrive" }, [], "mirror").onDemand)
+})
+
+t("ls do espelho", () => {
+  const l = M.parseListing(JSON.stringify({ pair: "drive", mode: "mirror", listing: { path: "", state: "synced", total: 2,
+    items: [{ name: "a.txt", size: 3, state: "synced" }, { name: "b.txt", size: 1, state: "syncing" }] } }))
+  assert.strictEqual(l.mirror, true)
+  assert.deepStrictEqual(l.items.map(i => i.state), ["synced", "syncing"])
+  assert.strictEqual(M.parseListing(JSON.stringify({ pair: "od", mode: "on-demand", listing: { items: [] } })).mirror, false)
+})
+
+t("versões válidas", () => {
+  const v = M.parseVersions(JSON.stringify({ name: "a.txt", pending: false, versions: [
+    { id: "3.0", current: true, modified_ms: 1795928588000, size: 2048, author: "Eu" },
+    { id: "0B1x-_=!.y", current: false, modified_ms: 1, size: null, author: null }] }))
+  assert.strictEqual(v.current, "3.0")
+  assert.deepStrictEqual(v.versions.map(x => [x.id, x.current, x.size]), [["3.0", true, 2048], ["0B1x-_=!.y", false, -1]])
+})
+
+t("versões truncadas ou inválidas viram null", () => {
+  assert.strictEqual(M.parseVersions('{"versions":[{"id":"1"'), null)
+  assert.strictEqual(M.parseVersions('{"versions":"x"}'), null)
+  assert.strictEqual(M.parseVersions("null"), null)
+})
+
+t("versões maliciosas são saneadas", () => {
+  const evil = [{ id: "../../x", current: true }, { id: "1; rm -rf ~" }, { id: "--expect-current" .replace("--", "") + " x" },
+    { id: "x".repeat(201) }, { id: 7 }, null, { id: "ok", current: true, author: "a".repeat(999), modified_ms: "ontem", size: -3 },
+    { id: "dois", current: true }]
+  const v = M.parseVersions(JSON.stringify({ versions: evil }))
+  assert.deepStrictEqual(v.versions.map(x => x.id), ["ok", "dois"])
+  assert.strictEqual(v.current, "ok", "só a primeira atual conta")
+  assert.strictEqual(v.versions[1].current, false)
+  assert.strictEqual(v.versions[0].author.length, 300)
+  assert.strictEqual(v.versions[0].modifiedMs, 0)
+  assert.strictEqual(v.versions[0].size, -1)
+})
+
+t("no máximo 100 versões", () => {
+  const many = Array.from({ length: 250 }, (_, i) => ({ id: String(i), current: i === 0 }))
+  assert.strictEqual(M.parseVersions(JSON.stringify({ versions: many })).versions.length, 100)
 })
 
 console.log(n + " testes ok")

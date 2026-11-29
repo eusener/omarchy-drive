@@ -82,5 +82,22 @@
   "accountPairs": "Pastas: %1",
   "addOnDemandHint": "Mostra o drive inteiro em %1 e baixa cada arquivo ao abrir.",
   "addMirrorHint": "Copia o drive inteiro para %1 e mantém as duas cópias em sincronia.",
-  "create": "Criar"
+  "create": "Criar",
+  "avail.synced": "Sincronizado",
+  "moreActions": "Mais ações",
+  "versions": "Versões",
+  "copyLink": "Copiar link",
+  "openInBrowser": "Abrir no navegador",
+  "linkCopied": "Link copiado.",
+  "linkNotCopied": "Não foi possível copiar; selecione o link abaixo.",
+  "waitingPair": "Aguardando o par…",
+  "versionsUnreadable": "Não foi possível ler as versões.",
+  "pendingEdit": "Há uma edição local ainda não enviada.",
+  "noOlderVersions": "Sem versões anteriores guardadas pelo provedor.",
+  "versionCurrent": "atual",
+  "restore": "Restaurar",
+  "saveCopy": "Salvar cópia",
+  "confirmRestore": "Esta versão vira a atual (o histórico fica).",
+  "restored": "Versão restaurada; o arquivo é atualizado em instantes.",
+  "versionSaved": "Versão salva em %1"
 }

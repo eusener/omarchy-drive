@@ -82,5 +82,22 @@
   "accountPairs": "Folders: %1",
   "addOnDemandHint": "Shows the whole drive in %1 and downloads each file when opened.",
   "addMirrorHint": "Copies the whole drive to %1 and keeps both copies in sync.",
-  "create": "Create"
+  "create": "Create",
+  "avail.synced": "Synced",
+  "moreActions": "More actions",
+  "versions": "Versions",
+  "copyLink": "Copy link",
+  "openInBrowser": "Open in browser",
+  "linkCopied": "Link copied.",
+  "linkNotCopied": "Could not copy; select the link below.",
+  "waitingPair": "Waiting for the pair…",
+  "versionsUnreadable": "Could not read the versions.",
+  "pendingEdit": "There is a local edit not uploaded yet.",
+  "noOlderVersions": "No older versions kept by the provider.",
+  "versionCurrent": "current",
+  "restore": "Restore",
+  "saveCopy": "Save a copy",
+  "confirmRestore": "This version becomes the current one (history is kept).",
+  "restored": "Version restored; the file updates in a moment.",
+  "versionSaved": "Version saved to %1"
 }

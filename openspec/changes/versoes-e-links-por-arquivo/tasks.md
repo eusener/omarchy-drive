@@ -23,10 +23,10 @@
 
 ## 4. Painel
 
-- [ ] 4.1 Validar no `Model.js` a saída de `versions --json` (id no formato aceito, até 100 itens) e o `mode` e os estados `synced`/`syncing` do `ls`; verificar com testes no node (válido, truncado, malicioso, limite de 100)
+- [x] 4.1 Validar no `Model.js` a saída de `versions --json` (id no formato aceito, até 100 itens) e o `mode` e os estados `synced`/`syncing` do `ls`; verificar com testes no node (válido, truncado, malicioso, limite de 100)
 - [ ] 4.2 Abrir o `FileBrowser` para pares espelho (ação "Arquivos" em todos os cartões, ícones de sincronizado e enviando, sem ações de cache no espelho) e acrescentar o menu "⋯" por arquivo com "Copiar link" (mostrando o link na linha no código 3) e "Abrir no navegador"; verificar com `qmllint` e no painel real copiando um link (conferido com `wl-paste`) num par espelho e num sob demanda
 - [ ] 4.3 Acrescentar a lista de versões com "Restaurar" (confirmação inline, passando a versão atual listada), "Salvar cópia", o aviso de "sem versões anteriores" e as mensagens de sucesso e erro na linha; verificar no painel real restaurando e salvando uma versão de um arquivo de teste e desligando a rede para ver o erro
-- [ ] 4.4 Adicionar as strings novas em `i18n/pt-BR.json` e `i18n/en.json`; verificar com `jq empty` e a conferência das chaves usadas
+- [x] 4.4 Adicionar as strings novas em `i18n/pt-BR.json` e `i18n/en.json`; verificar com `jq empty` e a conferência das chaves usadas
 
 ## 5. Validação real
 

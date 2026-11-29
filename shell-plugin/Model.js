@@ -104,7 +104,7 @@ function glyph(overall, running) {
 }
 
 var MAX_ITEMS = 500
-var AVAIL = ["cloud", "offline", "pinned", "syncing"]
+var AVAIL = ["cloud", "offline", "pinned", "syncing", "synced"]
 
 // Saída de `omarchy-drive ls --json` (dado não confiável).
 function parseListing(text) {
@@ -128,11 +128,42 @@ function parseListing(text) {
   }
   return {
     pair: str(doc.pair),
+    // Espelho: só "synced"/"syncing" e sem ações de cache.
+    mirror: doc.mode === "mirror",
     path: str(l.path),
     state: AVAIL.indexOf(l.state) >= 0 ? l.state : "cloud",
     total: Math.max(num(l.total), items.length),
     items: items
   }
+}
+
+var MAX_VERSIONS = 100
+var VERSION_ID = /^[A-Za-z0-9._=!-]{1,200}$/
+
+// Saída de `omarchy-drive versions --json` (dado não confiável). Versões com
+// id fora do formato aceito pela CLI são descartadas: o id volta como
+// argumento de `restore`/`save-version`.
+function parseVersions(text) {
+  var doc
+  try { doc = JSON.parse(text) } catch (e) { return null }
+  if (!doc || typeof doc !== "object" || !Array.isArray(doc.versions)) return null
+  var out = []
+  var raw = doc.versions.slice(0, MAX_VERSIONS)
+  var current = ""
+  for (var i = 0; i < raw.length; i++) {
+    var v = raw[i]
+    if (!v || typeof v !== "object" || typeof v.id !== "string" || !VERSION_ID.test(v.id)) continue
+    var isCurrent = v.current === true && current === ""
+    if (isCurrent) current = v.id
+    out.push({
+      id: v.id,
+      modifiedMs: typeof v.modified_ms === "number" && isFinite(v.modified_ms) ? v.modified_ms : 0,
+      size: typeof v.size === "number" && isFinite(v.size) && v.size >= 0 ? v.size : -1,
+      author: str(v.author),
+      current: isCurrent
+    })
+  }
+  return { name: str(doc.name), pending: doc.pending === true, current: current, versions: out }
 }
 
 // Saída de `omarchy-drive pair mode ... --dry-run --json`.
@@ -155,6 +186,7 @@ function parseEstimate(text) {
 // Ícone (Nerd Font) de cada estado de disponibilidade.
 function stateGlyph(state, dir) {
   if (state === "syncing") return "\u{F0552}"
+  if (state === "synced") return dir ? "\u{F024B}" : "\u{F05E0}"
   if (state === "pinned") return "\u{F0403}"
   if (state === "offline") return "\u{F05E0}"
   return dir ? "\u{F024B}" : "\u{F0163}"
