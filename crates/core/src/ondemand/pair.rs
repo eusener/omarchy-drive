@@ -561,6 +561,40 @@ impl OnDemandPair {
         Ok(result)
     }
 
+    /// Aplica as mudanças remotas. Numa listagem completa (primeira montagem
+    /// ou cursor invalidado), cada lote é gravado assim que chega e a visão é
+    /// refeita a cada 2 s: a pasta vai se preenchendo em vez de ficar vazia
+    /// até o fim. `on_count` recebe o total de itens listados até o momento.
+    pub async fn refresh_remote(
+        &self,
+        remote_path: &str,
+        on_count: &(dyn Fn(u64) + Send + Sync),
+    ) -> Result<crate::remote_sync::RemoteChanges> {
+        let count = AtomicU64::new(0);
+        // Primeiro lote aparece na hora; depois, a cada 2 s.
+        let last_view: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let on_batch = |batch: &[crate::model::RemoteItem]| {
+            let n = count.fetch_add(batch.len() as u64, Ordering::Relaxed) + batch.len() as u64;
+            on_count(n);
+            if self.st(|s| s.upsert_remote(batch)).is_err() {
+                return;
+            }
+            let mut last = last_view.lock().unwrap();
+            if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2)) {
+                *last = Some(std::time::Instant::now());
+                let _ = self.rebuild_view();
+            }
+        };
+        crate::remote_sync::RemoteSync {
+            provider: self.provider.as_ref(),
+            state: &self.state,
+            pair: &self.name,
+            remote_path,
+        }
+        .refresh_with_progress(&self.root_id, &on_batch)
+        .await
+    }
+
     /// Fixa ou desafixa (CLI `pin`/`unpin`).
     pub fn set_pinned(&self, ino: u64, pinned: bool) -> FsResult<()> {
         self.get(ino).ok_or(FsError::NotFound)?;

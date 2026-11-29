@@ -826,3 +826,30 @@ async fn revisao_nova_com_mesmo_conteudo_mantem_o_cache() {
     e.cache.hydrate(v.get(n.ino).unwrap()).await.unwrap();
     assert_eq!(e.mem.downloads.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn primeira_listagem_mostra_progresso_e_preenche_a_pasta_aos_poucos() {
+    let e = env();
+    for i in 0..2500 {
+        e.mem.remote_write(&format!("f{i:04}.txt"), b"x");
+    }
+    e.mem.list_page.store(500, Ordering::SeqCst);
+    // Par recém-montado: ainda sem árvore salva (a raiz já é conhecida).
+    let od = Arc::new(od_pair(&e));
+    assert!(od.children(ROOT_INO).is_empty());
+    let seen: Arc<Mutex<Vec<(u64, usize)>>> = Arc::default();
+    let (s2, od2) = (seen.clone(), od.clone());
+    od.refresh_remote("", &move |n| {
+        // Itens já visíveis na montagem quando o lote `n` chega.
+        s2.lock().unwrap().push((n, od2.children(ROOT_INO).len()));
+    })
+    .await
+    .unwrap();
+    let seen = seen.lock().unwrap().clone();
+    let counts: Vec<u64> = seen.iter().map(|(n, _)| *n).collect();
+    assert_eq!(counts, vec![500, 1000, 1500, 2000, 2500]);
+    // A partir do segundo lote, os itens do primeiro já aparecem.
+    assert!(seen[1].1 >= 500, "pasta vazia durante a listagem: {seen:?}");
+    od.rebuild_view().unwrap();
+    assert_eq!(od.children(ROOT_INO).len(), 2500);
+}

@@ -26,6 +26,9 @@ pub struct Quota {
     pub total: Option<u64>,
 }
 
+/// Recebe cada lote de itens de uma listagem completa.
+pub type ListProgress<'a> = &'a (dyn Fn(&[RemoteItem]) + Send + Sync);
+
 /// Abstração comum a Google Drive e OneDrive.
 ///
 /// Os ids são opacos. O motor mantém a árvore remota (id → pai/nome) e só
@@ -46,6 +49,19 @@ pub trait Provider: Send + Sync {
 
     /// Lista recursivamente todo o conteúdo abaixo de `root_id`.
     async fn list_tree(&self, root_id: &str) -> Result<Vec<RemoteItem>>;
+
+    /// Como [`list_tree`](Self::list_tree), entregando cada lote de itens a
+    /// `on_batch` assim que chega (progresso da primeira listagem, que num
+    /// drive grande leva minutos). O padrão entrega tudo num lote só, no fim.
+    async fn list_tree_progress(
+        &self,
+        root_id: &str,
+        on_batch: ListProgress<'_>,
+    ) -> Result<Vec<RemoteItem>> {
+        let items = self.list_tree(root_id).await?;
+        on_batch(&items);
+        Ok(items)
+    }
 
     /// Mudanças desde `cursor`. Pode retornar itens fora da raiz; o motor filtra.
     async fn changes(&self, root_id: &str, cursor: &str) -> Result<ChangeBatch>;

@@ -599,3 +599,18 @@ async fn motor_espelho_recusa_par_sob_demanda() {
         "par sob demanda não pode rodar no motor espelho"
     );
 }
+
+#[tokio::test]
+async fn primeira_listagem_do_espelho_limpa_o_progresso_ao_terminar() {
+    let e = env(50);
+    for i in 0..30 {
+        e.mem.remote_write(&format!("f{i}.txt"), b"x");
+    }
+    e.mem
+        .list_page
+        .store(10, std::sync::atomic::Ordering::SeqCst);
+    e.settle().await;
+    let p = e.status.snapshot().pairs["t"].clone();
+    assert_eq!(p.listing, None);
+    assert_eq!(read_local(&e.root, "f29.txt").unwrap(), b"x");
+}

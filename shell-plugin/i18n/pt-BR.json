@@ -49,5 +49,6 @@
   "pendingUploads": {
     "one": "%1 alteração aguardando envio",
     "other": "%1 alterações aguardando envio"
-  }
+  },
+  "listing": "Listando o drive… %1 itens recebidos"
 }

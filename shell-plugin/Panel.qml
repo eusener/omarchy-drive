@@ -286,6 +286,11 @@ Panel {
                 color: root.dim
               }
               PlainLabel {
+                visible: modelData.listing >= 0
+                text: strings.t("listing").arg(Commons.I18n.formatNumber(modelData.listing))
+                color: root.foreground
+              }
+              PlainLabel {
                 visible: modelData.onDemand
                 text: strings.t("onDemandCache")
                   .arg(Model.humanBytes(modelData.cacheUsed, Commons.I18n.formatNumber))

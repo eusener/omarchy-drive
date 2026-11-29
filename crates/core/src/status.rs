@@ -72,6 +72,10 @@ pub struct PairStatus {
     /// Operações locais ainda não aplicadas no provedor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_uploads: Option<usize>,
+    /// Listagem completa em andamento: itens recebidos até agora (a primeira
+    /// listagem de um drive grande leva minutos).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

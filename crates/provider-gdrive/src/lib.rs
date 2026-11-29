@@ -10,6 +10,7 @@ use futures::{StreamExt, TryStreamExt};
 use omarchy_drive_core::hash::hash_bytes;
 use omarchy_drive_core::http::{self, HttpError};
 use omarchy_drive_core::oauth::{OAuthEndpoints, TokenManager};
+use omarchy_drive_core::provider::ListProgress;
 use omarchy_drive_core::{ChangeBatch, HashKind, Provider, Quota, RemoteItem, shortcut};
 use reqwest::StatusCode;
 use serde::Deserialize;
@@ -268,6 +269,15 @@ impl GDrive {
 
     /// Lista todas as páginas de `files.list` para a consulta `q`.
     async fn list_query(&self, q: &str, all_drives: bool) -> Result<Vec<RemoteItem>> {
+        self.list_query_progress(q, all_drives, &|_| {}).await
+    }
+
+    async fn list_query_progress(
+        &self,
+        q: &str,
+        all_drives: bool,
+        on_batch: ListProgress<'_>,
+    ) -> Result<Vec<RemoteItem>> {
         let fields = format!("nextPageToken,files({FILE_FIELDS})");
         let mut out = Vec::new();
         let mut page: Option<String> = None;
@@ -280,7 +290,14 @@ impl GDrive {
                 query.push(("pageToken", p.as_str()));
             }
             let l: FileList = self.get_json(&format!("{API}/files"), &query).await?;
-            out.extend(l.files.into_iter().filter(|f| !f.trashed).map(map_file));
+            let items: Vec<RemoteItem> = l
+                .files
+                .into_iter()
+                .filter(|f| !f.trashed)
+                .map(map_file)
+                .collect();
+            on_batch(&items);
+            out.extend(items);
             match l.next_page_token {
                 Some(p) => page = Some(p),
                 None => return Ok(out),
@@ -464,10 +481,20 @@ impl Provider for GDrive {
     }
 
     async fn list_tree(&self, root_id: &str) -> Result<Vec<RemoteItem>> {
+        self.list_tree_progress(root_id, &|_| {}).await
+    }
+
+    async fn list_tree_progress(
+        &self,
+        root_id: &str,
+        on_batch: ListProgress<'_>,
+    ) -> Result<Vec<RemoteItem>> {
         if root_id == "root" || root_id == self.drive_root_id().await? {
             // Raiz do drive: uma listagem plana é bem mais barata; o motor
             // filtra pela ancestralidade.
-            return self.list_query("trashed = false", false).await;
+            return self
+                .list_query_progress("trashed = false", false, on_batch)
+                .await;
         }
         let mut out = Vec::new();
         let mut seen: HashSet<String> = HashSet::from([root_id.to_string()]);
@@ -478,11 +505,14 @@ impl Provider for GDrive {
                     .buffer_unordered(LIST_CONCURRENCY)
                     .try_collect()
                     .await?;
-            for it in results.into_iter().flatten() {
-                if it.is_dir && seen.insert(it.id.clone()) {
-                    level.push(it.id.clone());
+            for batch in results {
+                on_batch(&batch);
+                for it in batch {
+                    if it.is_dir && seen.insert(it.id.clone()) {
+                        level.push(it.id.clone());
+                    }
+                    out.push(it);
                 }
-                out.push(it);
             }
         }
         Ok(out)

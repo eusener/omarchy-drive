@@ -44,7 +44,9 @@ function parse(text) {
       onDemand: p.mode === "on-demand",
       cacheUsed: num(p.cache_used),
       cacheLimit: num(p.cache_limit),
-      pendingUploads: num(p.pending_uploads)
+      pendingUploads: num(p.pending_uploads),
+      // Listagem completa em andamento (-1 = nenhuma).
+      listing: typeof p.listing === "number" && isFinite(p.listing) && p.listing >= 0 ? p.listing : -1
     })
   }
   // Contas: só existem a partir do status.json versão 2.

@@ -146,8 +146,8 @@ Miniaturas e indexadores não disparam downloads: a montagem aparece como `fuse.
 a trata como remota (com miniaturas "só locais", o padrão do Nautilus, elas não são geradas ali), e
 processos como o localsearch recebem "permissão negada" ao abrir o que não está em cache; outros
 programas podem ser acrescentados em `ondemand_background_readers`. A primeira montagem lista o drive
-inteiro antes de mostrar o conteúdo (cerca de 4 minutos para 30 mil itens no OneDrive); depois disso
-só as mudanças são buscadas. A pasta precisa estar vazia, porque o conteúdo ficaria
+inteiro (cerca de 2 minutos para 40 mil itens no OneDrive): a pasta vai se preenchendo enquanto isso,
+e o status e o painel mostram quantos itens já chegaram. Depois disso só as mudanças são buscadas. A pasta precisa estar vazia, porque o conteúdo ficaria
 escondido sob a montagem. No painel, uma conta do OneDrive sem pares ganha o botão "Mostrar o OneDrive
 em ~/OneDrive (sob demanda)".
 

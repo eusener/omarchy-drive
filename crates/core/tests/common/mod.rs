@@ -48,6 +48,8 @@ pub struct MemProvider {
     pub refuse_upload: Mutex<Option<String>>,
     /// Itens mandados para a lixeira.
     pub trashed: AtomicUsize,
+    /// Listagem completa em páginas deste tamanho (0 = tudo de uma vez).
+    pub list_page: AtomicUsize,
 }
 
 impl MemProvider {
@@ -228,6 +230,22 @@ impl Provider for MemProvider {
             }
         }
         Ok(out)
+    }
+    async fn list_tree_progress(
+        &self,
+        root: &str,
+        on_batch: omarchy_drive_core::provider::ListProgress<'_>,
+    ) -> Result<Vec<RemoteItem>> {
+        let all = self.list_tree(root).await?;
+        let page = self.list_page.load(Ordering::SeqCst);
+        if page == 0 {
+            on_batch(&all);
+        } else {
+            for chunk in all.chunks(page) {
+                on_batch(chunk);
+            }
+        }
+        Ok(all)
     }
     async fn changes(&self, _root: &str, cursor: &str) -> Result<ChangeBatch> {
         self.check_online()?;

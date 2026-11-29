@@ -180,14 +180,13 @@ fn local_status(od: &OnDemandPair, name: &str, status: &StatusHub) {
 /// ainda há operações no diário.
 async fn tick(r: &Running, pair: &SyncPair, status: &StatusHub) -> Result<bool> {
     let od = &r.od;
-    let changes = RemoteSync {
-        provider: od.provider.as_ref(),
-        state: &od.state,
-        pair: &pair.name,
-        remote_path: &pair.remote,
-    }
-    .refresh(&od.root_id)
-    .await?;
+    let changes = od
+        .refresh_remote(&pair.remote, &|n| {
+            status.update(&pair.name, |s| s.listing = Some(n));
+        })
+        .await;
+    status.update(&pair.name, |s| s.listing = None);
+    let changes = changes?;
     let notifier = r.mounted.notifier();
     let inval = |inos: &[u64]| {
         if let Some(n) = &notifier {

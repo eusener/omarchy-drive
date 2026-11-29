@@ -665,6 +665,9 @@ fn print_status(d: &StatusDoc) {
         };
         println!("● {name} [{}] — {state}", p.provider);
         println!("  {} ↔ /{}", p.local, p.remote);
+        if let Some(n) = p.listing {
+            println!("  listando o drive: {n} itens recebidos (primeira listagem)");
+        }
         if p.mode.as_deref() == Some("on-demand") {
             println!(
                 "  sob demanda: {} de {} em cache, {} envio(s) pendente(s)",

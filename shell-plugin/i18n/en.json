@@ -49,5 +49,6 @@
   "pendingUploads": {
     "one": "%1 change waiting to upload",
     "other": "%1 changes waiting to upload"
-  }
+  },
+  "listing": "Listing the drive… %1 items so far"
 }

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use anyhow::Result;
 use tracing::info;
 
-use crate::provider::Provider;
+use crate::provider::{ListProgress, Provider};
 use crate::state::State;
 use crate::tree::RemoteTree;
 
@@ -65,11 +65,12 @@ impl RemoteSync<'_> {
         Ok(root.id)
     }
 
-    async fn full_listing(&self, root_id: &str) -> Result<()> {
+    async fn full_listing(&self, root_id: &str, on_batch: ListProgress<'_>) -> Result<()> {
         info!(pair = %self.pair, "listagem remota completa");
         // O cursor vem antes da listagem para não perder mudanças no meio.
         let cursor = self.provider.start_cursor(root_id).await?;
-        let items = self.provider.list_tree(root_id).await?;
+        let items = self.provider.list_tree_progress(root_id, on_batch).await?;
+        info!(pair = %self.pair, itens = items.len(), "listagem remota concluída");
         self.st(|s| {
             s.replace_remote(&items)?;
             s.set(KV_CURSOR, &cursor)
@@ -78,9 +79,19 @@ impl RemoteSync<'_> {
 
     /// Aplica as mudanças remotas à árvore salva.
     pub async fn refresh(&self, root_id: &str) -> Result<RemoteChanges> {
+        self.refresh_with_progress(root_id, &|_| {}).await
+    }
+
+    /// Como [`refresh`](Self::refresh); numa listagem completa, `on_batch`
+    /// recebe cada lote de itens assim que chega.
+    pub async fn refresh_with_progress(
+        &self,
+        root_id: &str,
+        on_batch: ListProgress<'_>,
+    ) -> Result<RemoteChanges> {
         let cursor = self.st(|s| s.get(KV_CURSOR))?;
         let Some(c) = cursor else {
-            self.full_listing(root_id).await?;
+            self.full_listing(root_id, on_batch).await?;
             return Ok(RemoteChanges {
                 relisted: true,
                 ..Default::default()
@@ -88,7 +99,7 @@ impl RemoteSync<'_> {
         };
         let batch = self.provider.changes(root_id, &c).await?;
         if batch.reset {
-            self.full_listing(root_id).await?;
+            self.full_listing(root_id, on_batch).await?;
             return Ok(RemoteChanges {
                 relisted: true,
                 ..Default::default()

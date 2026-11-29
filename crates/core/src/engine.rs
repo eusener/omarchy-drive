@@ -367,7 +367,19 @@ impl PairEngine {
 
     /// Aplica as mudanças remotas à árvore salva. Devolve se algo mudou.
     async fn refresh_remote(&self, root_id: &str) -> Result<bool> {
-        Ok(self.remote_sync().refresh(root_id).await?.any())
+        // Numa listagem completa, o status mostra quantos itens já chegaram.
+        let count = std::sync::atomic::AtomicU64::new(0);
+        let on_batch = |batch: &[RemoteItem]| {
+            let n = count.fetch_add(batch.len() as u64, std::sync::atomic::Ordering::Relaxed)
+                + batch.len() as u64;
+            self.set_status(|s| s.listing = Some(n));
+        };
+        let r = self
+            .remote_sync()
+            .refresh_with_progress(root_id, &on_batch)
+            .await;
+        self.set_status(|s| s.listing = None);
+        Ok(r?.any())
     }
 
     // ------------------------------------------------------------------

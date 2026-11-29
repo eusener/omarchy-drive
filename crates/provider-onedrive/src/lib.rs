@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use omarchy_drive_core::http::{self, HttpError};
 use omarchy_drive_core::oauth::{OAuthEndpoints, TokenManager};
+use omarchy_drive_core::provider::ListProgress;
 use omarchy_drive_core::{ChangeBatch, HashKind, Provider, Quota, RemoteItem};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE};
@@ -170,13 +171,15 @@ impl OneDrive {
 
     /// Listagem completa do drive via `delta` (bem mais rápida que a busca
     /// em largura quando a raiz do par é a raiz do drive).
-    async fn list_all_delta(&self) -> Result<Vec<RemoteItem>> {
+    async fn list_all_delta(&self, on_batch: ListProgress<'_>) -> Result<Vec<RemoteItem>> {
         let base = &self.base;
         let mut url = format!("{base}/root/delta?$select={SELECT}");
         let mut out = Vec::new();
         loop {
             let page: Page = self.get_json(&url).await?;
-            out.extend(live_items(&page)?);
+            let items = live_items(&page)?;
+            on_batch(&items);
+            out.extend(items);
             match page.next()? {
                 PageNext::More(n) => url = n,
                 PageNext::Done(_) => return Ok(out),
@@ -427,8 +430,16 @@ impl Provider for OneDrive {
     }
 
     async fn list_tree(&self, root_id: &str) -> Result<Vec<RemoteItem>> {
+        self.list_tree_progress(root_id, &|_| {}).await
+    }
+
+    async fn list_tree_progress(
+        &self,
+        root_id: &str,
+        on_batch: ListProgress<'_>,
+    ) -> Result<Vec<RemoteItem>> {
         if root_id == self.drive_root_id().await? {
-            return self.list_all_delta().await;
+            return self.list_all_delta(on_batch).await;
         }
         let mut out = Vec::new();
         let mut frontier = vec![root_id.to_string()];
@@ -440,6 +451,7 @@ impl Provider for OneDrive {
                 .await?;
             for items in level {
                 frontier.extend(items.iter().filter(|i| i.is_dir).map(|i| i.id.clone()));
+                on_batch(&items);
                 out.extend(items);
             }
         }
