@@ -118,13 +118,17 @@ omarchy-drive sync [par]        # força um ciclo (roda local se o daemon estive
 omarchy-drive pause|resume [par]
 omarchy-drive conflicts [--clear]
 omarchy-drive confirm <par>     # libera exclusão em massa retida (--undo desiste dela; sob demanda)
-omarchy-drive ls ~/OneDrive/Projetos      # sob demanda: estado de cada item (--json para scripts)
+omarchy-drive ls ~/OneDrive/Projetos      # estado de cada item, nos dois modos (--json para scripts)
 omarchy-drive pin ~/OneDrive/Projetos     # "Sempre manter offline": baixa e não sai do cache
 omarchy-drive unpin ~/OneDrive/Projetos   # volta a poder sair do cache
 omarchy-drive free ~/OneDrive/Projetos    # "Liberar espaço": desafixa e tira do cache
 omarchy-drive pair set onedrive --cache-max 20   # limite do cache em GB (vale sem remontar)
 omarchy-drive cache [par] [--clear]       # uso do cache; --clear libera o que pode ser baixado de novo
 omarchy-drive pair remove <par> --force   # sob demanda com envios pendentes (edições ficam no cache)
+omarchy-drive versions ~/GoogleDrive/plano.md            # versões guardadas pelo provedor (--json)
+omarchy-drive restore ~/GoogleDrive/plano.md <versão>    # volta a uma versão (--expect-current <atual>)
+omarchy-drive save-version ~/GoogleDrive/plano.md <versão> [destino]  # cópia fora dos pares
+omarchy-drive link ~/GoogleDrive/plano.md [--copy|--open]  # link na web; --copy usa o wl-copy
 journalctl --user -u omarchy-drive -f
 ```
 
@@ -159,6 +163,22 @@ inteiro (cerca de 2 minutos para 40 mil itens no OneDrive): a pasta vai se preen
 e o status e o painel mostram quantos itens já chegaram. Depois disso só as mudanças são buscadas. A pasta precisa estar vazia, porque o conteúdo ficaria
 escondido sob a montagem. No painel, uma conta do OneDrive sem pares ganha o botão "Mostrar o OneDrive
 em ~/OneDrive (sob demanda)".
+
+**Versões e links** valem para arquivos de qualquer par, nos dois modos e nos dois provedores.
+`versions` mostra o histórico que o provedor guarda (no Drive, as revisões; no OneDrive, as versões),
+com a atual primeiro. `restore` faz uma versão antiga virar a atual sem apagar o histórico, e o par
+baixa o conteúdo restaurado logo em seguida. A restauração é recusada se o arquivo tem uma edição
+local ainda não enviada, se o par é somente download ou se o arquivo mudou no provedor desde a
+listagem (`--expect-current` recebe a versão que era a atual; sem ele, vale a versão lida na hora).
+`save-version` grava uma versão antiga fora dos pares, por padrão na pasta de downloads com a data no
+nome (`plano (versão 2026-11-10 14-30).md`), sem sobrescrever nada e com o conteúdo conferido.
+`link` imprime o link do arquivo ou pasta na web; com `--copy`, o link vai para a área de
+transferência, e sem `wl-copy` o comando imprime o link e sai com código 3. Documentos do Google
+(`.gdoc`...) têm link, mas o histórico deles fica no Google Docs. Com o daemon rodando, esses comandos
+esperam a passada em curso do par (até 60 s; depois, "par ocupado"). No **OneDrive**, cada envio gera
+uma única versão: o conteúdo vai pela sessão de upload com a data de modificação no próprio envio,
+sem ajuste de data depois (que criava uma segunda versão); se o servidor não aplicar a data, o arquivo
+fica com a data do envio, o que só afeta a exibição.
 
 **Na barra:** clique esquerdo abre o painel, clique direito sincroniza, clique do meio
 pausa ou retoma. No painel, as teclas são `S` (sincronizar), `P` (pausar/retomar),

@@ -19,7 +19,7 @@
 - [x] 3.1 Acrescentar ao socket `Versions`, `Restore`, `SaveVersion` e `Link`, executados pela tarefa do par entre passadas (espera máxima de 60 s, depois "par ocupado") e seguidos de uma passada imediata depois de restaurar; repassar chaveiro bloqueado como erro sem pedir senha; verificar com testes de que uma restauração não roda no meio de uma passada e de que um par ocupado devolve erro em vez de esperar sem limite, e chamando as requisições contra o daemon real
 - [x] 3.2 Implementar `versions <caminho> [--json]`, `restore <caminho> <versão> [--expect-current <versão>]` (sem a opção, usa a atual lida na hora e avisa) e `save-version <caminho> <versão> [destino]`, pelo daemon quando ele roda e direto quando não; verificar rodando os comandos num par de teste real nos dois casos
 - [x] 3.3 Implementar `link <caminho> [--copy|--open]` (`wl-copy` com saída em `/dev/null`, limite de 5 s, código 3 e link impresso sem cópia) e fazer o `ls` aceitar pares espelho; verificar copiando um link e conferindo com `wl-paste`, e com `PATH` sem `wl-copy` (código 3)
-- [ ] 3.4 Documentar no README (Uso) os comandos de versões e links e o comportamento da data no OneDrive; verificar rodando os comandos exatamente como documentados
+- [x] 3.4 Documentar no README (Uso) os comandos de versões e links e o comportamento da data no OneDrive; verificar rodando os comandos exatamente como documentados
 
 ## 4. Painel
 
