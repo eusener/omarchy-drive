@@ -165,10 +165,32 @@ impl Supervisor {
                 .iter()
                 .map(|a| (a.name.clone(), a.provider.to_string(), a.label.clone())),
         );
-        for pair in self.cfg.pairs.clone() {
+        for mut pair in self.cfg.pairs.clone() {
             // Já rodando com a mesma configuração (recarga parcial).
             if self.pairs.contains_key(&pair.name) {
                 continue;
+            }
+            // Troca de modo interrompida (queda no meio): termina antes de
+            // iniciar, e a configuração passa a refletir o modo em que ficou.
+            match crate::switch::resume(&self.dirs, &pair) {
+                Ok(Some(mode)) if mode != pair.mode => {
+                    pair.mode = mode;
+                    if let Some(p) = self.cfg.pairs.iter_mut().find(|p| p.name == pair.name) {
+                        p.mode = mode;
+                    }
+                    if let Err(e) = self.cfg.save(&self.dirs.config_file()) {
+                        error!(pair = %pair.name, "gravando o modo retomado: {e:#}");
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    error!(pair = %pair.name, "{e:#}");
+                    self.status.update(&pair.name, |s| {
+                        s.state = PairState::Error;
+                        s.last_error = Some(format!("{e:#}"));
+                    });
+                    continue;
+                }
             }
             let account = self.cfg.account(&pair.account).cloned();
             self.status.update(&pair.name, |s| {
@@ -179,6 +201,14 @@ impl Supervisor {
                     .unwrap_or_default();
                 s.local = pair.local.display().to_string();
                 s.remote = pair.remote.clone();
+                if pair.mode == PairMode::OnDemand {
+                    s.mode = Some("on-demand".into());
+                } else {
+                    s.mode = None;
+                    s.cache_used = None;
+                    s.cache_limit = None;
+                    s.pending_uploads = None;
+                }
                 s.state = if pair.paused {
                     PairState::Paused
                 } else {
@@ -251,6 +281,78 @@ impl Supervisor {
         }
         self.start_all();
         Ok(())
+    }
+
+    /// Troca o modo de um par: confere, para, converte, grava e reinicia.
+    async fn switch_mode(&mut self, name: &str, mode: &str, dry_run: bool) -> Result<String> {
+        let to = crate::switch::parse_mode(mode)?;
+        let pair = self
+            .cfg
+            .pair(name)
+            .cloned()
+            .with_context(|| format!("par {name} não encontrado"))?;
+        if dry_run {
+            let est = crate::switch::estimate(&self.dirs, &pair, to)?;
+            return Ok(serde_json::to_string(&est)?);
+        }
+        if pair.mode == to {
+            anyhow::bail!("o par {name} já está nesse modo");
+        }
+        if self
+            .status
+            .snapshot()
+            .pairs
+            .get(name)
+            .is_some_and(|p| p.listing.is_some())
+        {
+            anyhow::bail!("o par {name} ainda está listando o drive; tente quando terminar");
+        }
+        let account = self
+            .cfg
+            .account(&pair.account)
+            .cloned()
+            .with_context(|| format!("conta {} não existe", pair.account))?;
+        let provider = providers::build(&self.cfg, &self.tokens, &account)?;
+        let target = if to == PairMode::OnDemand {
+            "on-demand"
+        } else {
+            "mirror"
+        };
+        self.status
+            .update(name, |s| s.switching = Some(target.to_string()));
+        if let Some(h) = self.pairs.remove(name) {
+            stop_handles(vec![h]).await;
+        }
+        info!(pair = %name, modo = target, "trocando o modo do par");
+        let res = async {
+            let est =
+                crate::switch::check_ready(&self.dirs, &self.cfg, &pair, to, provider).await?;
+            let (dirs, p) = (self.dirs.clone(), pair.clone());
+            let report = tokio::task::spawn_blocking(move || crate::switch::convert(&dirs, &p, to))
+                .await??;
+            Ok::<_, anyhow::Error>((est, report))
+        }
+        .await;
+        self.status.update(name, |s| s.switching = None);
+        match res {
+            Ok((est, report)) => {
+                if let Some(p) = self.cfg.pairs.iter_mut().find(|p| p.name == name) {
+                    p.mode = to;
+                }
+                self.cfg.save(&self.dirs.config_file())?;
+                self.start_all();
+                Ok(serde_json::to_string(
+                    &serde_json::json!({ "estimate": est, "report": report }),
+                )?)
+            }
+            Err(e) => {
+                warn!(pair = %name, "troca de modo recusada: {e:#}");
+                // Volta a rodar no modo em que ficou (uma conversão
+                // interrompida é retomada aqui).
+                self.start_all();
+                Err(e)
+            }
+        }
     }
 
     /// Par sob demanda montado que contém o caminho absoluto `path`, com o
@@ -393,6 +495,11 @@ impl Supervisor {
                 };
                 r.map_err(|e| anyhow::anyhow!("{e}"))
             }
+            Request::SwitchMode {
+                pair,
+                mode,
+                dry_run,
+            } => self.switch_mode(&pair, &mode, dry_run).await,
             Request::SetCacheLimit { pair, bytes } => {
                 let p = self
                     .cfg

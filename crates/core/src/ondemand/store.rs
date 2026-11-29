@@ -106,6 +106,15 @@ impl State {
         Ok(())
     }
 
+    /// Remove as tabelas do modo sob demanda (o par voltou a ser espelho).
+    pub fn disable_on_demand(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "DROP TABLE IF EXISTS od_inode; DROP TABLE IF EXISTS od_cache; \
+             DROP TABLE IF EXISTS od_pin; DROP TABLE IF EXISTS od_ops;",
+        )?;
+        Ok(())
+    }
+
     fn insert_root(&self, root_remote_id: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO od_inode (ino, remote_id) VALUES (?1, ?2)",

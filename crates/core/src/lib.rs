@@ -2,6 +2,7 @@
 //! sincronização de 3 vias, estado persistente e motor de execução.
 
 pub mod config;
+pub mod convert;
 pub mod engine;
 pub mod hash;
 pub mod http;

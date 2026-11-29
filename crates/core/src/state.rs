@@ -105,6 +105,12 @@ impl State {
         Ok(())
     }
 
+    /// Esvazia a base (o par deixou de ser espelho).
+    pub fn clear_base(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM base", [])?;
+        Ok(())
+    }
+
     /// Remove `path` e tudo abaixo dele.
     pub fn forget_base(&self, path: &str) -> Result<()> {
         self.conn.execute(

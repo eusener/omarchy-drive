@@ -198,6 +198,18 @@ enum PairCmd {
         on_demand: bool,
     },
     List,
+    /// Troca o modo do par (mirror ou on-demand), reaproveitando o que já
+    /// está no disco.
+    Mode {
+        name: String,
+        /// mirror (espelho) ou on-demand (sob demanda).
+        mode: String,
+        /// Só mostra a estimativa, sem trocar.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Altera ajustes de um par existente.
     Set {
         name: String,
@@ -568,6 +580,12 @@ pub async fn run(cli: Cli) -> Result<()> {
         Cmd::Unpin { path } => availability(&path, "unpin").await?,
         Cmd::Free { path } => availability(&path, "free").await?,
         Cmd::Ls { path, json, limit } => ls(&path, json, limit).await?,
+        Cmd::Pair(PairCmd::Mode {
+            name,
+            mode,
+            dry_run,
+            json,
+        }) => pair_mode(&name, &mode, dry_run, json).await?,
         Cmd::Pair(PairCmd::Set { name, cache_max }) => {
             let (dirs, mut cfg) = load()?;
             let Some(gb) = cache_max else {
@@ -797,6 +815,97 @@ fn ondemand_pending(dirs: &Dirs, pair: &SyncPair) -> usize {
         .and_then(|st| omarchy_drive_core::ondemand::journal::load(&st))
         .map(|ops| ops.len())
         .unwrap_or(0)
+}
+
+fn print_estimate(e: &serde_json::Value) {
+    let b = |v: &serde_json::Value| human(v.as_u64().unwrap_or(0));
+    let to = if e["to"] == "mirror" {
+        "espelho"
+    } else {
+        "sob demanda"
+    };
+    println!("Troca para {to}:");
+    println!(
+        "  aproveitados do disco: {} arquivo(s), {}",
+        e["reuse_files"],
+        b(&e["reuse_bytes"])
+    );
+    if e["to"] == "mirror" {
+        println!(
+            "  a baixar: {} arquivo(s), {} (precisa de {} livres; há {})",
+            e["download_files"],
+            b(&e["download_bytes"]),
+            b(&e["needed_bytes"]),
+            b(&e["free_bytes"])
+        );
+        if e["fits"] == false {
+            println!("  espaço insuficiente: a troca seria recusada");
+        }
+    }
+}
+
+/// `pair mode`: pelo daemon (para, converte, reinicia) ou neste processo.
+async fn pair_mode(name: &str, mode: &str, dry_run: bool, json: bool) -> Result<()> {
+    let (dirs, mut cfg) = load()?;
+    let to = crate::switch::parse_mode(mode)?;
+    let req = Request::SwitchMode {
+        pair: name.into(),
+        mode: mode.into(),
+        dry_run,
+    };
+    let out: serde_json::Value = match ipc::call(&dirs.socket(), &req).await {
+        Ok(r) if r.ok => serde_json::from_str(&r.message)?,
+        Ok(r) => bail!("{}", r.message),
+        Err(_) => {
+            let pair = cfg
+                .pair(name)
+                .cloned()
+                .with_context(|| format!("par {name} não encontrado"))?;
+            if dry_run {
+                serde_json::to_value(crate::switch::estimate(&dirs, &pair, to)?)?
+            } else {
+                let acc = cfg
+                    .account(&pair.account)
+                    .cloned()
+                    .with_context(|| format!("conta {} não existe", pair.account))?;
+                let provider =
+                    providers::build(&cfg, &token_store::detect(&dirs.tokens_dir()).await, &acc)?;
+                let est = crate::switch::check_ready(&dirs, &cfg, &pair, to, provider).await?;
+                let report = crate::switch::convert(&dirs, &pair, to)?;
+                if let Some(p) = cfg.pairs.iter_mut().find(|p| p.name == name) {
+                    p.mode = to;
+                }
+                cfg.save(&dirs.config_file())?;
+                serde_json::json!({ "estimate": est, "report": report })
+            }
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string(&out)?);
+        return Ok(());
+    }
+    if dry_run {
+        print_estimate(&out);
+        return Ok(());
+    }
+    print_estimate(&out["estimate"]);
+    let r = &out["report"];
+    println!(
+        "Par {name} agora em {}: {} arquivo(s) reaproveitado(s).",
+        if to == PairMode::Mirror {
+            "espelho"
+        } else {
+            "sob demanda"
+        },
+        r["moved_files"]
+    );
+    if let Some(d) = r["leftovers_dir"].as_str() {
+        println!(
+            "  {} arquivo(s) fora da sincronização guardado(s) em {d}",
+            r["leftovers"]
+        );
+    }
+    Ok(())
 }
 
 /// Par sob demanda que contém o caminho absoluto e o caminho relativo.

@@ -76,6 +76,9 @@ pub struct PairStatus {
     /// listagem de um drive grande leva minutos).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing: Option<u64>,
+    /// Troca de modo em andamento (modo de destino).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switching: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -4,6 +4,7 @@ mod daemon;
 mod ipc;
 mod ondemand;
 mod providers;
+mod switch;
 
 use anyhow::Result;
 use clap::Parser;

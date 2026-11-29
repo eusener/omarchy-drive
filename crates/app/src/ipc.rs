@@ -37,6 +37,12 @@ pub enum Request {
         path: String,
         action: String,
     },
+    /// Troca o modo do par (`mirror`/`on-demand`); `dry_run` só estima.
+    SwitchMode {
+        pair: String,
+        mode: String,
+        dry_run: bool,
+    },
     /// Novo limite do cache de um par sob demanda (aplicado sem remontar).
     SetCacheLimit {
         pair: String,

@@ -14,11 +14,11 @@
 
 ## 3. Troca de modo
 
-- [ ] 3.1 Implementar a estimativa da troca (reaproveitado, a baixar, espaço livre via `statvfs`) e as pré-condições (diário vazio no sob demanda; ciclo completo com plano vazio, sem retenção nem falhas no espelho; listagem em andamento conta como pendência); verificar com testes de cada recusa e da estimativa com `include`
-- [ ] 3.2 Implementar a conversão espelho → sob demanda (arquivos da `base` para `cache/<ino>` com entrada limpa, atalhos nativos apagados, sobras para `sobras/<par>/<data>/`, pastas vazias removidas, `base` limpa, fallback de cópia com hash em `EXDEV`); verificar com teste ponta a ponta no `MemProvider`: espelho sincronizado, conversão, visão sob demanda com os mesmos arquivos em cache e nenhum `download()`
-- [ ] 3.3 Implementar a conversão sob demanda → espelho (cache para os caminhos da visão com mtime remoto e `base` preenchida; tabelas `od_*` e cache apagados); verificar com teste ponta a ponta: o primeiro ciclo do espelho baixa só os arquivos fora do cache e não gera conflito nem upload
-- [ ] 3.4 Tornar as duas conversões retomáveis por `kv.converting`, retomando na partida do par; verificar com testes que interrompem a conversão no meio (falha injetada) e conferem que a retomada termina sem perder arquivos
-- [ ] 3.5 Expor a troca no daemon (`SwitchMode`: para o par, converte, grava `mode`, reinicia) e na CLI (`pair mode <par> <mirror|on-demand> [--dry-run] [--json]`, local sem daemon), com o status indicando a troca em andamento; verificar trocando um par de teste real nos dois sentidos e conferindo arquivos, cache e downloads
+- [x] 3.1 Implementar a estimativa da troca (reaproveitado, a baixar, espaço livre via `statvfs`) e as pré-condições (diário vazio no sob demanda; ciclo completo com plano vazio, sem retenção nem falhas no espelho; listagem em andamento conta como pendência); verificar com testes de cada recusa e da estimativa com `include`
+- [x] 3.2 Implementar a conversão espelho → sob demanda (arquivos da `base` para `cache/<ino>` com entrada limpa, atalhos nativos apagados, sobras para `sobras/<par>/<data>/`, pastas vazias removidas, `base` limpa, fallback de cópia com hash em `EXDEV`); verificar com teste ponta a ponta no `MemProvider`: espelho sincronizado, conversão, visão sob demanda com os mesmos arquivos em cache e nenhum `download()`
+- [x] 3.3 Implementar a conversão sob demanda → espelho (cache para os caminhos da visão com mtime remoto e `base` preenchida; tabelas `od_*` e cache apagados); verificar com teste ponta a ponta: o primeiro ciclo do espelho baixa só os arquivos fora do cache e não gera conflito nem upload
+- [x] 3.4 Tornar as duas conversões retomáveis por `kv.converting`, retomando na partida do par; verificar com testes que interrompem a conversão no meio (falha injetada) e conferem que a retomada termina sem perder arquivos
+- [x] 3.5 Expor a troca no daemon (`SwitchMode`: para o par, converte, grava `mode`, reinicia) e na CLI (`pair mode <par> <mirror|on-demand> [--dry-run] [--json]`, local sem daemon), com o status indicando a troca em andamento; verificar trocando um par de teste real nos dois sentidos e conferindo arquivos, cache e downloads
 
 ## 4. Painel
 
