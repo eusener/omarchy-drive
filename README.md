@@ -220,7 +220,8 @@ OMARCHY_DRIVE_LOG=debug cargo run -p omarchy-drive -- daemon
 | Drives compartilhados (Google) e SharePoint/bibliotecas (OneDrive) | ⏳ |
 | Limite de banda e pausa em rede medida | ⏳ |
 | Varredura local incremental pelo inotify, com reconciliação completa periódica | ✅ |
-| Emblemas e menus específicos de gerenciadores de arquivos (o estado já é legível por qualquer um via `user.omarchy-drive.state`) e "copiar link" | ⏳ |
+| Emblemas e menus específicos de gerenciadores de arquivos (o estado já é legível por qualquer um via `user.omarchy-drive.state`; "copiar link" e versões já estão no painel e na CLI) | ⏳ |
 | Arquivos sob demanda via FUSE (estilo ExpanDrive), com cache, "manter offline" e fila offline | ✅ |
 | Troca de modo por par (espelho ↔ sob demanda) sem baixar de novo; "Sempre manter offline" e "Liberar espaço" por arquivo no painel, na CLI e em atributo estendido | ✅ |
-| Histórico de versões e "restaurar versão" pela CLI | ⏳ |
+| Histórico de versões, "restaurar versão", salvar versão antiga e copiar/abrir link, na CLI e no painel, nos dois modos | ✅ |
+| Uma versão por envio no OneDrive (data aplicada no próprio envio) | ✅ |

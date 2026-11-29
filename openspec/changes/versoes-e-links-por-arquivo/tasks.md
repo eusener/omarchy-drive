@@ -30,7 +30,8 @@
 
 ## 5. Validação real
 
-- [ ] 5.1 Em pastas de teste descartáveis do Google Drive e do OneDrive, nos modos espelho e sob demanda: listar versões, restaurar (conteúdo local atualizado sem cópia de conflito e histórico mantido, conferidos pela API com `curl`), recusa com edição pendente e com remoto alterado, salvar uma versão antiga e copiar e abrir o link; a change só é arquivada com esta tarefa concluída
+- [x] 5.1 Em pastas de teste descartáveis do Google Drive e do OneDrive, nos modos espelho e sob demanda: listar versões, restaurar (conteúdo local atualizado sem cópia de conflito e histórico mantido, conferidos pela API com `curl`), recusa com edição pendente e com remoto alterado, salvar uma versão antiga e copiar e abrir o link; a change só é arquivada com esta tarefa concluída
+  - Resultado (2026-11-29): roteiro rodado nos pares de teste `gd-ver` (Drive, espelho), `gd-ver-od` (Drive, sob demanda), `od-ver` (OneDrive, espelho) e `od-ver-od` (OneDrive, sob demanda), todos ok: versões listadas, cópia antiga salva e conferida, recusa com edição em andamento e com remoto alterado por `curl`, restauração com o conteúdo local de volta, histórico conferido pela API e sem cópia de conflito, link copiado (conferido com `wl-paste`) e aberto. A validação revelou e corrigiu dois problemas: a fila do par não era atendida enquanto o disco assentava (a edição subia antes da conferência) e o conflito falso no sob demanda do Drive quando a `version` sobe sozinha depois do envio.
 - [ ] 5.2 Rodar `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `qmllint`, os testes do `Model.js` e atualizar o roadmap; verificar a saída
 
 ## Workflow follow-up
