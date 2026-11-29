@@ -87,9 +87,11 @@ não confiável em `Model.js`) e dispara ações executando o próprio CLI. Muda
 
 ## Testes
 
-`core/tests/engine.rs` tem um `MemProvider` completo (com flags para simular token expirado,
-cursor invalidado e nomes recusados) usado nos testes ponta a ponta; novos cenários do motor devem
-usá-lo. Os provedores reais têm só testes de contrato com fixtures (`provider-onedrive/tests/`);
+`core/tests/common/mod.rs` tem um `MemProvider` completo (com flags para simular token expirado,
+cursor invalidado, nomes recusados, falta de rede, download corrompido e listagem em páginas), usado
+pelos testes ponta a ponta do motor (`engine.rs`), do modo sob demanda (`ondemand.rs`), da troca de
+modo (`convert.rs`) e pela montagem FUSE real (`crates/fuse/tests/`, pulada sem `/dev/fuse`); novos
+cenários devem usá-lo. Os provedores reais têm só testes de contrato com fixtures (`provider-onedrive/tests/`);
 ainda não há testes contra as APIs reais.
 
 ## Planejamento
