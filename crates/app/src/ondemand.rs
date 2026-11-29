@@ -172,7 +172,7 @@ fn local_status(od: &OnDemandPair, name: &str, status: &StatusHub) {
         s.pending_uploads = Some(pending);
         s.pending_deletes = held as usize;
         s.cache_used = Some(used);
-        s.cache_limit = Some(od.cache_limit);
+        s.cache_limit = Some(od.cache_limit());
     });
 }
 
@@ -245,7 +245,7 @@ async fn tick(r: &Running, pair: &SyncPair, status: &StatusHub) -> Result<bool> 
         s.pending_deletes = held as usize;
         s.pending_uploads = Some(pending);
         s.cache_used = Some(used);
-        s.cache_limit = Some(od.cache_limit);
+        s.cache_limit = Some(od.cache_limit());
         s.mode = Some("on-demand".into());
         s.warnings = od
             .view()
@@ -271,6 +271,7 @@ pub async fn pair_loop(
     mut rx: mpsc::Receiver<PairCmd>,
     settings: Settings,
     status: Arc<StatusHub>,
+    published: tokio::sync::watch::Sender<Option<Arc<OnDemandPair>>>,
 ) {
     let name = pair.name.clone();
     status.update(&name, |s| {
@@ -308,6 +309,7 @@ pub async fn pair_loop(
     };
 
     hook_transfers(&running.od, name.clone(), status.clone(), settings.clone());
+    let _ = published.send(Some(running.od.clone()));
     local_status(&running.od, &name, &status);
     let mut last_quota: Option<Instant> = None;
     let mut idle_streak: u32 = 0;
@@ -404,6 +406,7 @@ pub async fn pair_loop(
             },
         }
     }
+    let _ = published.send(None);
     // A operação em curso já terminou (o worker roda dentro de `tick`).
     let local = pair.local.clone();
     let res = tokio::task::spawn_blocking(move || running.mounted.unmount()).await;

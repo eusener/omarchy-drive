@@ -2,15 +2,15 @@
 
 ## 1. Disponibilidade por item (núcleo e FUSE)
 
-- [ ] 1.1 Criar `core::ondemand::availability` com o estado de cada nó (`syncing` > `pinned` > `offline` > `cloud`, pastas `pinned` só por fixação própria ou de ancestral) e a listagem de uma pasta (nome, pasta, tamanho, estado; limite com total); verificar com testes da precedência e da herança de fixação
-- [ ] 1.2 Implementar `OnDemandPair::free` (desafixa o item e os fixados abaixo; tira do cache os limpos e fechados; marca os abertos para sair ao fechar; mantém os sujos) e a marca de saída em `ContentCache::closed`; verificar com testes de pasta com arquivo sujo, arquivo aberto liberado ao fechar e uso do cache caindo na medida
-- [ ] 1.3 Implementar no FUSE `getxattr`/`listxattr` de `user.omarchy-drive.state` e recusa de `setxattr`/`removexattr` (`EPERM` para o nome, `ENOTSUP`/`ENODATA` para outros); verificar com teste de integração que lê o atributo de um arquivo em cache (`offline`) e de um fora do cache (`cloud`) e falha ao gravar
+- [x] 1.1 Criar `core::ondemand::availability` com o estado de cada nó (`syncing` > `pinned` > `offline` > `cloud`, pastas `pinned` só por fixação própria ou de ancestral) e a listagem de uma pasta (nome, pasta, tamanho, estado; limite com total); verificar com testes da precedência e da herança de fixação
+- [x] 1.2 Implementar `OnDemandPair::free` (desafixa o item e os fixados abaixo; tira do cache os limpos e fechados; marca os abertos para sair ao fechar; mantém os sujos) e a marca de saída em `ContentCache::closed`; verificar com testes de pasta com arquivo sujo, arquivo aberto liberado ao fechar e uso do cache caindo na medida
+- [x] 1.3 Implementar no FUSE `getxattr`/`listxattr` de `user.omarchy-drive.state` e recusa de `setxattr`/`removexattr` (`EPERM` para o nome, `ENOTSUP`/`ENODATA` para outros); verificar com teste de integração que lê o atributo de um arquivo em cache (`offline`) e de um fora do cache (`cloud`) e falha ao gravar
 
 ## 2. Daemon, IPC e CLI de disponibilidade
 
-- [ ] 2.1 Publicar o `Arc<OnDemandPair>` de cada par montado no `Supervisor` e acrescentar ao socket `ListDir`, `Availability` e `SetCacheLimit`, com `cache_limit` atômico e a recarga parcial ignorando mudança só de `cache_max_bytes`; verificar com teste do `reload` (limite novo não reinicia o par) e chamando as requisições contra o daemon real
-- [ ] 2.2 Implementar na CLI `ls <caminho> [--json] [--limit]`, `free <caminho>` e `pair set <par> --cache-max <GB>`, passando pelo daemon quando ele roda e direto no estado quando não; `pin`/`unpin` também passam pelo daemon; verificar com testes da resolução de caminho (dentro e fora de par sob demanda) e rodando os comandos no par `onedrive`
-- [ ] 2.3 Documentar no README (Uso e Arquivos sob demanda) os estados, `ls`, `free`, `pair set` e o atributo estendido; verificar rodando os comandos exatamente como documentados
+- [x] 2.1 Publicar o `Arc<OnDemandPair>` de cada par montado no `Supervisor` e acrescentar ao socket `ListDir`, `Availability` e `SetCacheLimit`, com `cache_limit` atômico e a recarga parcial ignorando mudança só de `cache_max_bytes`; verificar com teste do `reload` (limite novo não reinicia o par) e chamando as requisições contra o daemon real
+- [x] 2.2 Implementar na CLI `ls <caminho> [--json] [--limit]`, `free <caminho>` e `pair set <par> --cache-max <GB>`, passando pelo daemon quando ele roda e direto no estado quando não; `pin`/`unpin` também passam pelo daemon; verificar com testes da resolução de caminho (dentro e fora de par sob demanda) e rodando os comandos no par `onedrive`
+- [x] 2.3 Documentar no README (Uso e Arquivos sob demanda) os estados, `ls`, `free`, `pair set` e o atributo estendido; verificar rodando os comandos exatamente como documentados
 
 ## 3. Troca de modo
 

@@ -118,8 +118,11 @@ omarchy-drive sync [par]        # força um ciclo (roda local se o daemon estive
 omarchy-drive pause|resume [par]
 omarchy-drive conflicts [--clear]
 omarchy-drive confirm <par>     # libera exclusão em massa retida (--undo desiste dela; sob demanda)
-omarchy-drive pin ~/OneDrive/Projetos     # sob demanda: mantém offline (baixa e não sai do cache)
+omarchy-drive ls ~/OneDrive/Projetos      # sob demanda: estado de cada item (--json para scripts)
+omarchy-drive pin ~/OneDrive/Projetos     # "Sempre manter offline": baixa e não sai do cache
 omarchy-drive unpin ~/OneDrive/Projetos   # volta a poder sair do cache
+omarchy-drive free ~/OneDrive/Projetos    # "Liberar espaço": desafixa e tira do cache
+omarchy-drive pair set onedrive --cache-max 20   # limite do cache em GB (vale sem remontar)
 omarchy-drive cache [par] [--clear]       # uso do cache; --clear libera o que pode ser baixado de novo
 omarchy-drive pair remove <par> --force   # sob demanda com envios pendentes (edições ficam no cache)
 journalctl --user -u omarchy-drive -f
@@ -142,6 +145,12 @@ renomear e apagar normalmente: as alterações são enviadas em segundo plano, 2
 ser fechado, com as mesmas garantias do modo espelho (conflito mantém as duas versões, exclusão vai
 para a lixeira, mais de `max_deletes_without_confirm` exclusões em 10 s ficam retidas até `confirm`).
 Sem rede, navegar e abrir o que está no cache continua funcionando e as edições esperam numa fila.
+Cada item tem um estado: **na nuvem** (`cloud`, abrir baixa), **offline** (`offline`, em cache, pode
+sair quando o espaço for preciso), **sempre offline** (`pinned`, fixado por ele ou por uma pasta acima)
+e **enviando** (`syncing`, alteração ainda não enviada). O estado aparece no `ls`, no painel e, para
+qualquer gerenciador de arquivos ou script, no atributo estendido somente leitura
+`user.omarchy-drive.state` (`getfattr -n user.omarchy-drive.state --only-values arquivo`). "Liberar
+espaço" nunca descarta edições pendentes, e um arquivo aberto sai do cache só quando é fechado.
 Miniaturas e indexadores não disparam downloads: a montagem aparece como `fuse.sshfs` para o GIO, que
 a trata como remota (com miniaturas "só locais", o padrão do Nautilus, elas não são geradas ali), e
 processos como o localsearch recebem "permissão negada" ao abrir o que não está em cache; outros

@@ -37,6 +37,21 @@ pub struct ContentCache {
     locks: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
     /// Descritores abertos por item (nunca despejados).
     open: Mutex<HashMap<u64, usize>>,
+    /// "Liberar espaço" pedido com o arquivo aberto: sai quando fechar.
+    free_on_close: Mutex<HashSet<u64>>,
+}
+
+/// Resultado de liberar o espaço de um arquivo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freed {
+    /// Saiu do cache (bytes liberados).
+    Now(u64),
+    /// Aberto: sai quando o último descritor fechar.
+    OnClose,
+    /// Edição ainda não enviada: fica.
+    KeptDirty,
+    /// Não estava em cache.
+    NotCached,
 }
 
 impl ContentCache {
@@ -53,6 +68,7 @@ impl ContentCache {
             state,
             locks: Mutex::new(HashMap::new()),
             open: Mutex::new(HashMap::new()),
+            free_on_close: Mutex::new(HashSet::new()),
         })
     }
 
@@ -155,13 +171,42 @@ impl ContentCache {
     }
 
     pub fn closed(&self, ino: u64) {
-        let mut o = self.open.lock().unwrap();
-        if let Some(n) = o.get_mut(&ino) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                o.remove(&ino);
+        let last = {
+            let mut o = self.open.lock().unwrap();
+            match o.get_mut(&ino) {
+                Some(n) => {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        o.remove(&ino);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
             }
+        };
+        if last && self.free_on_close.lock().unwrap().remove(&ino) {
+            // Liberado enquanto aberto; só sai se não foi editado nesse meio.
+            let _ = self.free_file(ino);
         }
+    }
+
+    /// "Liberar espaço" de um arquivo: sai do cache se estiver limpo e
+    /// fechado; aberto, sai ao fechar; editado, fica.
+    pub fn free_file(&self, ino: u64) -> Result<Freed> {
+        let Some(e) = self.st(|s| s.cache_get(ino))? else {
+            return Ok(Freed::NotCached);
+        };
+        if e.dirty {
+            return Ok(Freed::KeptDirty);
+        }
+        if self.is_open(ino) {
+            self.free_on_close.lock().unwrap().insert(ino);
+            return Ok(Freed::OnClose);
+        }
+        self.drop_copy(ino)?;
+        Ok(Freed::Now(e.size))
     }
 
     pub fn is_open(&self, ino: u64) -> bool {
@@ -263,7 +308,7 @@ impl ContentCache {
 /// lados o têm: o provedor pode trocar a revisão sem mudar o conteúdo (o Drive
 /// incrementa a versão depois de processar um envio), e isso não pode custar
 /// um download nem tirar o arquivo do uso offline.
-fn same_content(e: &CacheEntry, n: &Node) -> bool {
+pub(crate) fn same_content(e: &CacheEntry, n: &Node) -> bool {
     match (&e.hash, &n.hash) {
         (Some(a), Some(b)) => a == b,
         _ => e.rev == n.rev,
@@ -299,4 +344,32 @@ pub fn clear_clean(st: &State, dir: &Path, protected: &HashSet<u64>) -> Result<(
         bytes += e.size;
     }
     Ok((n, bytes))
+}
+
+/// "Liberar espaço" sem o daemon (sem montagem, logo sem arquivos abertos):
+/// desafixa `ino` e os fixados abaixo e remove do cache os arquivos limpos da
+/// subárvore. Devolve (arquivos liberados, bytes, editados mantidos).
+pub fn free_offline(st: &State, view: &View, dir: &Path, ino: u64) -> Result<(usize, u64, usize)> {
+    for p in st.pinned()? {
+        if p == ino || super::availability::pinned_by(view, &HashSet::from([ino]), p) {
+            st.set_pinned(p, false)?;
+        }
+    }
+    let (mut n, mut bytes, mut kept) = (0, 0, 0);
+    for f in view.files_under(ino) {
+        let Some(e) = st.cache_get(f)? else { continue };
+        if e.dirty {
+            kept += 1;
+            continue;
+        }
+        match std::fs::remove_file(dir.join(f.to_string())) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        st.cache_remove(f)?;
+        n += 1;
+        bytes += e.size;
+    }
+    Ok((n, bytes, kept))
 }

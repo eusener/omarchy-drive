@@ -2,6 +2,7 @@
 //! remota e baixa o conteúdo ao abrir. Aqui fica a parte sem FUSE (estado,
 //! visão, cache e diário), testável com o provedor em memória.
 
+pub mod availability;
 pub mod cache;
 pub mod journal;
 pub mod pair;

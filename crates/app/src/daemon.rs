@@ -11,6 +11,7 @@ use notify::{RecursiveMode, Watcher};
 use omarchy_drive_core::config::{Config, Dirs, PairMode, Settings, SyncPair};
 use omarchy_drive_core::engine::{PairEngine, ScanScope};
 use omarchy_drive_core::oauth::is_auth_expired;
+use omarchy_drive_core::ondemand::pair::OnDemandPair;
 use omarchy_drive_core::state::State;
 use omarchy_drive_core::status::{AuthState, PairState, StatusHub};
 use omarchy_drive_core::token_store::{self, TokenStore, is_keyring_locked};
@@ -35,6 +36,8 @@ pub(crate) enum PairCmd {
 struct PairHandle {
     tx: mpsc::Sender<PairCmd>,
     task: JoinHandle<()>,
+    /// Par sob demanda montado (publicado pela tarefa do par ao montar).
+    od: Option<tokio::sync::watch::Receiver<Option<Arc<OnDemandPair>>>>,
 }
 
 struct Supervisor {
@@ -211,7 +214,6 @@ impl Supervisor {
     /// desmonta a pasta, e programas com arquivos abertos nela perderiam o acesso.
     async fn reload(&mut self) -> Result<()> {
         let new = Config::load(&self.dirs.config_file())?;
-        let global_changed = new.settings != self.cfg.settings || new.oauth != self.cfg.oauth;
         let snap = self.status.snapshot();
         let stale: Vec<String> = self
             .pairs
@@ -223,15 +225,7 @@ impl Supervisor {
                     || snap.pairs.get(*name).is_some_and(|p| {
                         matches!(p.state, PairState::AuthExpired | PairState::Error)
                     });
-                let (old_p, new_p) = (self.cfg.pair(name), new.pair(name));
-                let account = |c: &Config, p: Option<&SyncPair>| {
-                    p.and_then(|p| c.account(&p.account)).cloned()
-                };
-                stuck
-                    || global_changed
-                    || new_p.is_none()
-                    || old_p != new_p
-                    || account(&self.cfg, old_p) != account(&new, new_p)
+                stuck || config_changed(&self.cfg, &new, name)
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -248,8 +242,40 @@ impl Supervisor {
             }
         }
         self.cfg = new;
+        // Pares que continuam rodando recebem o limite do cache atual.
+        for (name, h) in &self.pairs {
+            let od = h.od.as_ref().and_then(|w| w.borrow().clone());
+            if let (Some(od), Some(p)) = (od, self.cfg.pair(name)) {
+                od.set_cache_limit(p.cache_limit(&self.cfg.settings));
+            }
+        }
         self.start_all();
         Ok(())
+    }
+
+    /// Par sob demanda montado que contém o caminho absoluto `path`, com o
+    /// caminho relativo dentro dele.
+    fn resolve_ondemand(&self, path: &str) -> Result<(String, Arc<OnDemandPair>, String)> {
+        let abs = std::path::Path::new(path);
+        let pair = self
+            .cfg
+            .pairs
+            .iter()
+            .filter(|p| p.mode == PairMode::OnDemand)
+            .find(|p| abs.starts_with(&p.local))
+            .with_context(|| format!("{path} não está num par sob demanda"))?;
+        let od = self
+            .pairs
+            .get(&pair.name)
+            .and_then(|h| h.od.as_ref())
+            .and_then(|w| w.borrow().clone())
+            .with_context(|| format!("o par {} ainda não está montado", pair.name))?;
+        let rel = abs
+            .strip_prefix(&pair.local)?
+            .to_string_lossy()
+            .trim_matches('/')
+            .to_string();
+        Ok((pair.name.clone(), od, rel))
     }
 
     fn spawn_pair(&self, pair: &omarchy_drive_core::config::SyncPair) -> Result<PairHandle> {
@@ -260,6 +286,7 @@ impl Supervisor {
         let provider = providers::build(&self.cfg, &self.tokens, account)?;
         if pair.mode == PairMode::OnDemand {
             let (tx, rx) = mpsc::channel(16);
+            let (pub_tx, pub_rx) = tokio::sync::watch::channel(None);
             let task = tokio::spawn(crate::ondemand::pair_loop(
                 pair.clone(),
                 self.dirs.clone(),
@@ -267,8 +294,13 @@ impl Supervisor {
                 rx,
                 self.cfg.settings.clone(),
                 self.status.clone(),
+                pub_tx,
             ));
-            return Ok(PairHandle { tx, task });
+            return Ok(PairHandle {
+                tx,
+                task,
+                od: Some(pub_rx),
+            });
         }
         let state = State::open(&self.dirs.pair_db(&pair.name))?;
         let engine = PairEngine::new(
@@ -282,7 +314,7 @@ impl Supervisor {
         let settings = self.cfg.settings.clone();
         let status = self.status.clone();
         let task = tokio::spawn(pair_loop(engine, rx, settings, status));
-        Ok(PairHandle { tx, task })
+        Ok(PairHandle { tx, task, od: None })
     }
 
     async fn set_paused(&mut self, pair: Option<&str>, paused: bool) -> Result<String> {
@@ -331,12 +363,86 @@ impl Supervisor {
                 }
                 Ok("conflitos limpos".into())
             }
+            Request::ListDir { path, limit } => {
+                let (name, od, rel) = self.resolve_ondemand(&path)?;
+                let ino = od
+                    .view()
+                    .resolve(&rel)
+                    .with_context(|| format!("{rel} não existe no par {name}"))?;
+                let listing = od
+                    .list_dir(ino, limit.clamp(1, 5000))?
+                    .with_context(|| format!("{path} não é uma pasta"))?;
+                Ok(serde_json::to_string(&serde_json::json!({
+                    "pair": name,
+                    "listing": listing,
+                }))?)
+            }
+            Request::Availability { path, action } => {
+                let (name, od, rel) = self.resolve_ondemand(&path)?;
+                let ino = od
+                    .view()
+                    .resolve(&rel)
+                    .with_context(|| format!("{rel} não existe no par {name}"))?;
+                let r = match action.as_str() {
+                    "pin" => od.keep_offline(ino).map(|_| "fixado".to_string()),
+                    "unpin" => od.set_pinned(ino, false).map(|_| "desafixado".to_string()),
+                    "free" => od
+                        .free(ino)
+                        .map(|r| serde_json::to_string(&r).unwrap_or_default()),
+                    other => anyhow::bail!("ação desconhecida: {other}"),
+                };
+                r.map_err(|e| anyhow::anyhow!("{e}"))
+            }
+            Request::SetCacheLimit { pair, bytes } => {
+                let p = self
+                    .cfg
+                    .pairs
+                    .iter_mut()
+                    .find(|p| p.name == pair)
+                    .with_context(|| format!("par {pair} não encontrado"))?;
+                anyhow::ensure!(
+                    p.mode == PairMode::OnDemand,
+                    "o limite do cache só vale para pares sob demanda"
+                );
+                p.cache_max_bytes = Some(bytes);
+                self.cfg.save(&self.dirs.config_file())?;
+                if let Some(od) = self
+                    .pairs
+                    .get(&pair)
+                    .and_then(|h| h.od.as_ref())
+                    .and_then(|w| w.borrow().clone())
+                {
+                    od.set_cache_limit(bytes);
+                    od.journal_changed.notify_one();
+                }
+                Ok(format!("limite do cache de {pair}: {bytes} bytes"))
+            }
             Request::Reload => self
                 .reload()
                 .await
                 .map(|_| "configuração recarregada".into()),
         }
     }
+}
+
+/// A configuração do par mudou de um jeito que exige reiniciá-lo? Ajustes
+/// gerais, o próprio par (sem contar o limite do cache, aplicado em memória)
+/// ou a conta dele.
+fn config_changed(old: &Config, new: &Config, name: &str) -> bool {
+    if new.settings != old.settings || new.oauth != old.oauth {
+        return true;
+    }
+    let norm = |p: Option<&SyncPair>| {
+        p.cloned().map(|mut p| {
+            p.cache_max_bytes = None;
+            p
+        })
+    };
+    let (old_p, new_p) = (norm(old.pair(name)), norm(new.pair(name)));
+    let account = |c: &Config, p: Option<&SyncPair>| p.and_then(|p| c.account(&p.account)).cloned();
+    new_p.is_none()
+        || old_p != new_p
+        || account(old, old_p.as_ref()) != account(new, new_p.as_ref())
 }
 
 /// Pede parada aos pares e espera até 10 s (um envio ou uma desmontagem em
@@ -683,6 +789,47 @@ pub async fn run(dirs: Dirs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cfg_com_par(cache: Option<u64>) -> Config {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("config.toml");
+        std::fs::write(
+            &f,
+            format!(
+                r#"
+            [[account]]
+            name = "a"
+            provider = "onedrive"
+            [[pair]]
+            name = "od"
+            account = "a"
+            local = "/tmp/od"
+            mode = "on-demand"
+            {}
+            "#,
+                cache
+                    .map(|c| format!("cache_max_bytes = {c}"))
+                    .unwrap_or_default()
+            ),
+        )
+        .unwrap();
+        Config::load(&f).unwrap()
+    }
+
+    #[test]
+    fn limite_do_cache_nao_reinicia_o_par() {
+        let antes = cfg_com_par(None);
+        assert!(!config_changed(&antes, &cfg_com_par(Some(20 << 30)), "od"));
+        let mut pausado = cfg_com_par(None);
+        pausado.pairs[0].paused = true;
+        assert!(config_changed(&antes, &pausado, "od"));
+        let mut outro_modo = cfg_com_par(None);
+        outro_modo.pairs[0].mode = PairMode::Mirror;
+        assert!(config_changed(&antes, &outro_modo, "od"));
+        let mut sem_par = cfg_com_par(None);
+        sem_par.pairs.clear();
+        assert!(config_changed(&antes, &sem_par, "od"));
+    }
 
     #[test]
     fn intervalo_dobra_nos_ciclos_ociosos_ate_o_teto() {

@@ -362,3 +362,73 @@ fn sobrescrever_arquivo_fora_do_cache_nao_baixa() {
     e.flush();
     assert_eq!(e.mem.remote_read("a.txt").unwrap(), b"novo");
 }
+
+fn get_xattr(p: &Path, name: &str) -> Result<String, i32> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+    let name = std::ffi::CString::new(name).unwrap();
+    let mut buf = vec![0u8; 64];
+    // SAFETY: ponteiros válidos durante a chamada; o tamanho é o do buffer.
+    let n = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap());
+    }
+    buf.truncate(n as usize);
+    Ok(String::from_utf8(buf).unwrap())
+}
+
+#[test]
+fn estado_no_atributo_estendido_somente_leitura() {
+    let Some(e) = env(
+        |m| {
+            m.remote_write("aberto.txt", b"a");
+            m.remote_write("nuvem.txt", b"n");
+        },
+        vec![],
+        false,
+    ) else {
+        return;
+    };
+    std::fs::read(e.p("aberto.txt")).unwrap();
+    let attr = omarchy_drive_fuse::fs::STATE_XATTR;
+    assert_eq!(get_xattr(&e.p("aberto.txt"), attr).unwrap(), "offline");
+    assert_eq!(get_xattr(&e.p("nuvem.txt"), attr).unwrap(), "cloud");
+    assert_eq!(get_xattr(&e.mnt, attr).unwrap(), "cloud");
+    assert_eq!(
+        get_xattr(&e.p("nuvem.txt"), "user.outro"),
+        Err(libc::ENODATA)
+    );
+    // listxattr anuncia o nome.
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(e.p("nuvem.txt").as_os_str().as_bytes()).unwrap();
+    let mut buf = vec![0u8; 128];
+    // SAFETY: ponteiros válidos durante a chamada.
+    let n = unsafe { libc::listxattr(path.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    assert!(n > 0);
+    assert!(String::from_utf8_lossy(&buf[..n as usize]).contains(attr));
+    // Gravar falha sem mudar nada.
+    let name = std::ffi::CString::new(attr).unwrap();
+    // SAFETY: ponteiros válidos durante a chamada.
+    let r = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            b"pinned".as_ptr().cast(),
+            6,
+            0,
+        )
+    };
+    assert_eq!(r, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    );
+    assert_eq!(get_xattr(&e.p("nuvem.txt"), attr).unwrap(), "cloud");
+}

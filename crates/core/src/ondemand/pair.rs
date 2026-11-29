@@ -98,6 +98,17 @@ pub fn build_view(s: &State) -> Result<View> {
     Ok(View::build(&root_id, with_ino, &journal::view_ops(s)?))
 }
 
+/// Resumo de um "Liberar espaço".
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FreeReport {
+    pub freed_files: usize,
+    pub freed_bytes: u64,
+    /// Abertos: saem quando fecharem.
+    pub on_close: usize,
+    /// Com edição pendente: ficam até o envio.
+    pub kept_dirty: usize,
+}
+
 pub struct OnDemandPair {
     pub name: String,
     pub provider: Arc<dyn Provider>,
@@ -106,7 +117,7 @@ pub struct OnDemandPair {
     pub root_id: String,
     pub download_only: bool,
     pub max_deletes: usize,
-    pub cache_limit: u64,
+    cache_limit: AtomicU64,
     view: RwLock<View>,
     /// O último despejo não conseguiu voltar ao limite.
     pub cache_over_limit: AtomicBool,
@@ -143,7 +154,7 @@ impl OnDemandPair {
             root_id,
             download_only,
             max_deletes,
-            cache_limit,
+            cache_limit: AtomicU64::new(cache_limit),
             view: RwLock::new(View::default()),
             cache_over_limit: AtomicBool::new(false),
             offline: AtomicBool::new(false),
@@ -236,7 +247,7 @@ impl OnDemandPair {
         let p = self.hydrate_reporting(&n).await?;
         if !n.native {
             let prot = self.cache.pinned_files(&self.view())?;
-            let ev = self.cache.evict(self.cache_limit, &prot)?;
+            let ev = self.cache.evict(self.cache_limit(), &prot)?;
             self.cache_over_limit
                 .store(ev.over_limit, Ordering::Relaxed);
         }
@@ -593,6 +604,92 @@ impl OnDemandPair {
         }
         .refresh_with_progress(&self.root_id, &on_batch)
         .await
+    }
+
+    /// Limite atual do cache (pode mudar sem remontar).
+    pub fn cache_limit(&self) -> u64 {
+        self.cache_limit.load(Ordering::Relaxed)
+    }
+
+    /// Novo limite do cache; o despejo passa a usá-lo na próxima abertura.
+    pub fn set_cache_limit(&self, bytes: u64) {
+        self.cache_limit.store(bytes, Ordering::Relaxed);
+    }
+
+    fn facts(&self) -> Result<super::availability::Facts> {
+        let dir = self.cache.path(0);
+        let dir = dir.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        self.st(|s| super::availability::Facts::load(s, &dir))
+    }
+
+    /// Disponibilidade de um item (na nuvem, offline, sempre offline, enviando).
+    pub fn availability(&self, ino: u64) -> Result<Option<super::availability::Availability>> {
+        let f = self.facts()?;
+        Ok(super::availability::state_of(&self.view(), &f, ino))
+    }
+
+    /// Conteúdo de uma pasta com o estado de cada item.
+    pub fn list_dir(&self, ino: u64, limit: usize) -> Result<Option<super::availability::Listing>> {
+        let f = self.facts()?;
+        Ok(super::availability::list_dir(&self.view(), &f, ino, limit))
+    }
+
+    /// "Sempre manter offline": fixa e acorda o laço do par, que baixa o que
+    /// faltar na hora.
+    pub fn keep_offline(&self, ino: u64) -> FsResult<()> {
+        self.set_pinned(ino, true)?;
+        self.journal_changed.notify_one();
+        Ok(())
+    }
+
+    /// "Liberar espaço": desafixa o item e os fixados abaixo dele, e tira do
+    /// cache o que pode ser baixado de novo (abertos saem ao fechar; editados
+    /// ficam). Devolve o resumo.
+    pub fn free(&self, ino: u64) -> FsResult<FreeReport> {
+        let files = {
+            let v = self.view();
+            if v.get(ino).is_none() {
+                return Err(FsError::NotFound);
+            }
+            v.files_under(ino)
+        };
+        let pins = self.st(|s| s.pinned())?;
+        for p in pins {
+            if p == ino || self.is_under(p, ino) {
+                self.st(|s| s.set_pinned(p, false))?;
+            }
+        }
+        let mut r = FreeReport::default();
+        for f in files {
+            match self.cache.free_file(f)? {
+                super::cache::Freed::Now(b) => {
+                    r.freed_files += 1;
+                    r.freed_bytes += b;
+                }
+                super::cache::Freed::OnClose => r.on_close += 1,
+                super::cache::Freed::KeptDirty => r.kept_dirty += 1,
+                super::cache::Freed::NotCached => {}
+            }
+        }
+        Ok(r)
+    }
+
+    /// `ino` está abaixo de `ancestor` na visão?
+    fn is_under(&self, ino: u64, ancestor: u64) -> bool {
+        let v = self.view();
+        let mut cur = ino;
+        for _ in 0..1024 {
+            match v.get(cur) {
+                Some(n) if n.ino != ROOT_INO => {
+                    if n.parent == ancestor {
+                        return true;
+                    }
+                    cur = n.parent;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Fixa ou desafixa (CLI `pin`/`unpin`).

@@ -26,6 +26,22 @@ pub enum Request {
     UndoDeletes {
         pair: String,
     },
+    /// Conteúdo de uma pasta de um par sob demanda, com o estado de cada item
+    /// (resposta em JSON na mensagem).
+    ListDir {
+        path: String,
+        limit: usize,
+    },
+    /// `pin`, `unpin` ou `free` de um caminho absoluto num par sob demanda.
+    Availability {
+        path: String,
+        action: String,
+    },
+    /// Novo limite do cache de um par sob demanda (aplicado sem remontar).
+    SetCacheLimit {
+        pair: String,
+        bytes: u64,
+    },
     ClearConflicts {
         pair: Option<String>,
     },

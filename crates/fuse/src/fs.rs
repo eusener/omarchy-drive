@@ -14,13 +14,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner,
     OpenAccMode, OpenFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow, WriteFlags,
 };
 use omarchy_drive_core::ondemand::pair::{FsError, OnDemandPair};
 use omarchy_drive_core::ondemand::view::Node;
 use tracing::{debug, warn};
 
 use crate::TTL;
+
+/// Atributo estendido, somente leitura, com a disponibilidade do item
+/// (`cloud`, `offline`, `pinned`, `syncing`), para qualquer ferramenta ler.
+pub const STATE_XATTR: &str = "user.omarchy-drive.state";
 
 /// Processos que não podem disparar downloads (miniaturas e indexadores).
 /// Os nomes são o `comm` do processo, truncado pelo kernel em 15 caracteres.
@@ -585,6 +589,69 @@ impl Filesystem for OnDemandFs {
                     reply.error(errno(&e))
                 }
             }
+        });
+    }
+
+    fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        if name != STATE_XATTR {
+            return reply.error(Errno::ENODATA);
+        }
+        let state = match self.pair.availability(ino.0) {
+            Ok(Some(s)) => s,
+            Ok(None) => return reply.error(Errno::ENOENT),
+            Err(e) => {
+                debug!(pair = %self.pair.name, "estado de {}: {e:#}", ino.0);
+                return reply.error(Errno::EIO);
+            }
+        };
+        let v = state.as_str().as_bytes();
+        if size == 0 {
+            reply.size(v.len() as u32);
+        } else if (size as usize) < v.len() {
+            reply.error(Errno::ERANGE);
+        } else {
+            reply.data(v);
+        }
+    }
+
+    fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        if self.pair.get(ino.0).is_none() {
+            return reply.error(Errno::ENOENT);
+        }
+        // Lista de nomes terminados em NUL.
+        let mut v = STATE_XATTR.as_bytes().to_vec();
+        v.push(0);
+        if size == 0 {
+            reply.size(v.len() as u32);
+        } else if (size as usize) < v.len() {
+            reply.error(Errno::ERANGE);
+        } else {
+            reply.data(&v);
+        }
+    }
+
+    fn setxattr(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        name: &OsStr,
+        _value: &[u8],
+        _flags: i32,
+        _position: u32,
+        reply: ReplyEmpty,
+    ) {
+        reply.error(if name == STATE_XATTR {
+            Errno::EPERM
+        } else {
+            Errno::ENOTSUP
+        });
+    }
+
+    fn removexattr(&self, _req: &Request, _ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        reply.error(if name == STATE_XATTR {
+            Errno::EPERM
+        } else {
+            Errno::ENOTSUP
         });
     }
 

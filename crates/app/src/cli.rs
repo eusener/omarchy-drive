@@ -66,6 +66,19 @@ enum Cmd {
     Pin { path: PathBuf },
     /// Desfaz o `pin`: o conteúdo volta a poder sair do cache.
     Unpin { path: PathBuf },
+    /// Lista uma pasta de um par sob demanda com o estado de cada item
+    /// (cloud, offline, pinned, syncing).
+    Ls {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+        /// Máximo de itens (pastas primeiro, por nome).
+        #[arg(long, default_value_t = 500)]
+        limit: usize,
+    },
+    /// "Liberar espaço": desafixa e tira do cache o que pode ser baixado de
+    /// novo (edições pendentes ficam; arquivos abertos saem ao fechar).
+    Free { path: PathBuf },
     /// Uso do cache dos pares sob demanda (`--clear` libera o que pode ser
     /// baixado de novo; edições pendentes e fixados ficam).
     Cache {
@@ -185,6 +198,13 @@ enum PairCmd {
         on_demand: bool,
     },
     List,
+    /// Altera ajustes de um par existente.
+    Set {
+        name: String,
+        /// Limite do cache em GB (pares sob demanda; vale sem remontar).
+        #[arg(long)]
+        cache_max: Option<f64>,
+    },
     /// Remove o par (os arquivos locais e remotos são mantidos).
     Remove {
         name: String,
@@ -544,8 +564,40 @@ pub async fn run(cli: Cli) -> Result<()> {
             };
             daemon_call(&dirs, req).await?;
         }
-        Cmd::Pin { path } => pin(&path, true).await?,
-        Cmd::Unpin { path } => pin(&path, false).await?,
+        Cmd::Pin { path } => availability(&path, "pin").await?,
+        Cmd::Unpin { path } => availability(&path, "unpin").await?,
+        Cmd::Free { path } => availability(&path, "free").await?,
+        Cmd::Ls { path, json, limit } => ls(&path, json, limit).await?,
+        Cmd::Pair(PairCmd::Set { name, cache_max }) => {
+            let (dirs, mut cfg) = load()?;
+            let Some(gb) = cache_max else {
+                bail!("nada para alterar (use --cache-max <GB>)");
+            };
+            anyhow::ensure!(gb > 0.0, "o limite precisa ser maior que zero");
+            let bytes = (gb * 1024.0 * 1024.0 * 1024.0) as u64;
+            let req = Request::SetCacheLimit {
+                pair: name.clone(),
+                bytes,
+            };
+            match ipc::call(&dirs.socket(), &req).await {
+                Ok(r) if r.ok => println!("Limite do cache de {name}: {gb} GB"),
+                Ok(r) => bail!("{}", r.message),
+                Err(_) => {
+                    let p = cfg
+                        .pairs
+                        .iter_mut()
+                        .find(|p| p.name == name)
+                        .with_context(|| format!("par {name} não encontrado"))?;
+                    anyhow::ensure!(
+                        p.mode == PairMode::OnDemand,
+                        "o limite do cache só vale para pares sob demanda"
+                    );
+                    p.cache_max_bytes = Some(bytes);
+                    cfg.save(&dirs.config_file())?;
+                    println!("Limite do cache de {name}: {gb} GB");
+                }
+            }
+        }
         Cmd::Cache { pair, clear } => {
             let (dirs, cfg) = load()?;
             let pairs: Vec<&SyncPair> = cfg
@@ -747,10 +799,11 @@ fn ondemand_pending(dirs: &Dirs, pair: &SyncPair) -> usize {
         .unwrap_or(0)
 }
 
-/// `pin`/`unpin`: acha o par sob demanda que contém o caminho e marca o item.
-async fn pin(path: &std::path::Path, pinned: bool) -> Result<()> {
-    let (dirs, cfg) = load()?;
-    let abs = std::path::absolute(expand_tilde(path))?;
+/// Par sob demanda que contém o caminho absoluto e o caminho relativo.
+fn resolve_ondemand_path<'a>(
+    cfg: &'a Config,
+    abs: &std::path::Path,
+) -> Result<(&'a SyncPair, String)> {
     let pair = cfg
         .pairs
         .iter()
@@ -762,26 +815,145 @@ async fn pin(path: &std::path::Path, pinned: bool) -> Result<()> {
         .to_string_lossy()
         .trim_matches('/')
         .to_string();
+    Ok((pair, rel))
+}
+
+fn abs_path(path: &std::path::Path) -> Result<PathBuf> {
+    Ok(std::path::absolute(expand_tilde(path))?)
+}
+
+/// Estado do par e visão, lidos direto (daemon parado).
+fn offline_view(
+    dirs: &Dirs,
+    pair: &SyncPair,
+) -> Result<(State, omarchy_drive_core::ondemand::view::View, PathBuf)> {
     let st = State::open(&dirs.pair_db(&pair.name))?;
     let view = omarchy_drive_core::ondemand::pair::build_view(&st)?;
-    let ino = view
-        .resolve(&rel)
-        .with_context(|| format!("{rel} não existe no par {}", pair.name))?;
-    st.set_pinned(ino, pinned)?;
-    drop(st);
-    if pinned {
-        println!("{} será mantido offline.", abs.display());
-        if dirs.socket().exists() {
-            let _ = ipc::call(
-                &dirs.socket(),
-                &Request::SyncNow {
-                    pair: Some(pair.name.clone()),
-                },
-            )
-            .await;
+    Ok((st, view, dirs.state.join("cache").join(&pair.name)))
+}
+
+/// `pin`, `unpin` e `free`: pelo daemon quando ele roda (respeita arquivos
+/// abertos e baixa na hora), direto no estado quando não.
+async fn availability(path: &std::path::Path, action: &str) -> Result<()> {
+    let (dirs, cfg) = load()?;
+    let abs = abs_path(path)?;
+    let (pair, rel) = resolve_ondemand_path(&cfg, &abs)?;
+    let req = Request::Availability {
+        path: abs.to_string_lossy().into_owned(),
+        action: action.into(),
+    };
+    let msg = match ipc::call(&dirs.socket(), &req).await {
+        Ok(r) if r.ok => r.message,
+        Ok(r) => bail!("{}", r.message),
+        Err(_) => {
+            let (st, view, cache_dir) = offline_view(&dirs, pair)?;
+            let ino = view
+                .resolve(&rel)
+                .with_context(|| format!("{rel} não existe no par {}", pair.name))?;
+            match action {
+                "pin" => st.set_pinned(ino, true)?,
+                "unpin" => st.set_pinned(ino, false)?,
+                _ => {
+                    let (n, bytes, kept) = omarchy_drive_core::ondemand::cache::free_offline(
+                        &st, &view, &cache_dir, ino,
+                    )?;
+                    return {
+                        println!(
+                            "{}: {n} arquivo(s) liberado(s), {}{}",
+                            abs.display(),
+                            human(bytes),
+                            if kept > 0 {
+                                format!(", {kept} com edição pendente mantido(s)")
+                            } else {
+                                String::new()
+                            }
+                        );
+                        Ok(())
+                    };
+                }
+            }
+            String::new()
         }
-    } else {
-        println!("{} pode sair do cache de novo.", abs.display());
+    };
+    match action {
+        "pin" => println!("{} será mantido offline.", abs.display()),
+        "unpin" => println!("{} pode sair do cache de novo.", abs.display()),
+        _ => {
+            let r: serde_json::Value = serde_json::from_str(&msg).unwrap_or_default();
+            let n = r["freed_files"].as_u64().unwrap_or(0);
+            let bytes = r["freed_bytes"].as_u64().unwrap_or(0);
+            let open = r["on_close"].as_u64().unwrap_or(0);
+            let kept = r["kept_dirty"].as_u64().unwrap_or(0);
+            println!(
+                "{}: {n} arquivo(s) liberado(s), {}",
+                abs.display(),
+                human(bytes)
+            );
+            if open > 0 {
+                println!("  {open} aberto(s): saem do cache quando forem fechados");
+            }
+            if kept > 0 {
+                println!("  {kept} com edição pendente: ficam até o envio");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `ls`: conteúdo de uma pasta sob demanda com o estado de cada item.
+async fn ls(path: &std::path::Path, json: bool, limit: usize) -> Result<()> {
+    let (dirs, cfg) = load()?;
+    let abs = abs_path(path)?;
+    let (pair, rel) = resolve_ondemand_path(&cfg, &abs)?;
+    let req = Request::ListDir {
+        path: abs.to_string_lossy().into_owned(),
+        limit,
+    };
+    let doc: serde_json::Value = match ipc::call(&dirs.socket(), &req).await {
+        Ok(r) if r.ok => serde_json::from_str(&r.message)?,
+        Ok(r) => bail!("{}", r.message),
+        Err(_) => {
+            let (st, view, cache_dir) = offline_view(&dirs, pair)?;
+            let facts = omarchy_drive_core::ondemand::availability::Facts::load(&st, &cache_dir)?;
+            let ino = view
+                .resolve(&rel)
+                .with_context(|| format!("{rel} não existe no par {}", pair.name))?;
+            let listing =
+                omarchy_drive_core::ondemand::availability::list_dir(&view, &facts, ino, limit)
+                    .with_context(|| format!("{} não é uma pasta", abs.display()))?;
+            serde_json::json!({ "pair": pair.name, "listing": listing })
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string(&doc)?);
+        return Ok(());
+    }
+    let l = &doc["listing"];
+    let items = l["items"].as_array().cloned().unwrap_or_default();
+    for it in &items {
+        let state = it["state"].as_str().unwrap_or("?");
+        let label = match state {
+            "cloud" => "na nuvem",
+            "offline" => "offline",
+            "pinned" => "sempre offline",
+            "syncing" => "enviando",
+            _ => state,
+        };
+        let dir = it["dir"].as_bool().unwrap_or(false);
+        let size = if dir {
+            String::new()
+        } else {
+            human(it["size"].as_u64().unwrap_or(0))
+        };
+        println!(
+            "{label:<15} {size:>9}  {}{}",
+            it["name"].as_str().unwrap_or(""),
+            if dir { "/" } else { "" }
+        );
+    }
+    let total = l["total"].as_u64().unwrap_or(0) as usize;
+    if total > items.len() {
+        println!("… mais {} item(ns) (use --limit)", total - items.len());
     }
     Ok(())
 }
@@ -789,6 +961,45 @@ async fn pin(path: &std::path::Path, pinned: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caminho_resolvido_para_o_par_sob_demanda() {
+        let mut cfg = Config::default();
+        for (name, local, mode) in [
+            ("drive", "/home/u/GoogleDrive", PairMode::Mirror),
+            ("od", "/home/u/OneDrive", PairMode::OnDemand),
+        ] {
+            cfg.pairs.push(SyncPair {
+                name: name.into(),
+                account: "a".into(),
+                local: local.into(),
+                remote: String::new(),
+                include: vec![],
+                ignore: vec![],
+                download_only: false,
+                paused: false,
+                full_scan_only: false,
+                mode,
+                cache_max_bytes: None,
+            });
+        }
+        let (p, rel) = resolve_ondemand_path(
+            &cfg,
+            std::path::Path::new("/home/u/OneDrive/Projetos/a.txt"),
+        )
+        .unwrap();
+        assert_eq!((p.name.as_str(), rel.as_str()), ("od", "Projetos/a.txt"));
+        let (_, rel) =
+            resolve_ondemand_path(&cfg, std::path::Path::new("/home/u/OneDrive")).unwrap();
+        assert_eq!(rel, "");
+        // Par espelho e caminho fora de qualquer par: recusados.
+        assert!(
+            resolve_ondemand_path(&cfg, std::path::Path::new("/home/u/GoogleDrive/x")).is_err()
+        );
+        assert!(resolve_ondemand_path(&cfg, std::path::Path::new("/tmp/x")).is_err());
+        // Prefixo de nome não é pasta: /home/u/OneDriveX não está em /home/u/OneDrive.
+        assert!(resolve_ondemand_path(&cfg, std::path::Path::new("/home/u/OneDriveX/a")).is_err());
+    }
 
     #[test]
     fn pasta_sob_demanda_vazia_ou_ausente_e_aceita() {

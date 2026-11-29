@@ -853,3 +853,36 @@ async fn primeira_listagem_mostra_progresso_e_preenche_a_pasta_aos_poucos() {
     od.rebuild_view().unwrap();
     assert_eq!(od.children(ROOT_INO).len(), 2500);
 }
+
+#[tokio::test]
+async fn liberar_espaco_respeita_editados_e_abertos() {
+    let e = env();
+    e.mem.remote_write("P/limpo.txt", &vec![1u8; 1000]);
+    e.mem.remote_write("P/editado.txt", &vec![2u8; 300]);
+    e.mem.remote_write("P/aberto.txt", &vec![3u8; 500]);
+    e.refresh().await;
+    let od = od_pair(&e);
+    let p = od.view().resolve("P").unwrap();
+    let ino = |n: &str| od.view().resolve(&format!("P/{n}")).unwrap();
+    for n in ["limpo.txt", "editado.txt", "aberto.txt"] {
+        od.open_read(ino(n), true).await.unwrap();
+    }
+    od.keep_offline(p).unwrap();
+    // Edição pendente em um, outro aberto por um programa.
+    od.begin_write(ino("editado.txt")).unwrap();
+    e.cache.opened(ino("aberto.txt"));
+    let antes = e.cache.used().unwrap();
+
+    let r = od.free(p).unwrap();
+    assert_eq!((r.freed_files, r.freed_bytes), (1, 1000));
+    assert_eq!((r.on_close, r.kept_dirty), (1, 1));
+    assert!(e.state.lock().unwrap().pinned().unwrap().is_empty());
+    assert_eq!(e.cache.used().unwrap(), antes - 1000);
+    assert!(!e.cache.path(ino("limpo.txt")).exists());
+    assert!(e.cache.path(ino("editado.txt")).exists());
+    // O aberto continua até ser fechado.
+    assert!(e.cache.path(ino("aberto.txt")).exists());
+    e.cache.closed(ino("aberto.txt"));
+    assert!(!e.cache.path(ino("aberto.txt")).exists());
+    assert_eq!(e.cache.used().unwrap(), 300);
+}
