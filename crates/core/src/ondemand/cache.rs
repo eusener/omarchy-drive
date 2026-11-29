@@ -78,7 +78,7 @@ impl ContentCache {
         let Some(e) = self.st(|s| s.cache_get(node.ino))? else {
             return Ok(false);
         };
-        Ok((e.dirty || e.rev == node.rev) && self.path(node.ino).exists())
+        Ok((e.dirty || same_content(&e, node)) && self.path(node.ino).exists())
     }
 
     /// Garante o conteúdo do arquivo no disco e devolve o caminho dele.
@@ -244,7 +244,7 @@ impl ContentCache {
             }
             let stale = match view.get(e.ino) {
                 None => true,
-                Some(n) => n.rev != e.rev,
+                Some(n) => !same_content(&e, n),
             };
             if stale {
                 self.drop_copy(e.ino)?;
@@ -256,6 +256,17 @@ impl ContentCache {
 
     pub fn used(&self) -> Result<u64> {
         self.st(|s| s.cache_used())
+    }
+}
+
+/// A cópia em cache tem o conteúdo do item remoto? Pelo hash quando os dois
+/// lados o têm: o provedor pode trocar a revisão sem mudar o conteúdo (o Drive
+/// incrementa a versão depois de processar um envio), e isso não pode custar
+/// um download nem tirar o arquivo do uso offline.
+fn same_content(e: &CacheEntry, n: &Node) -> bool {
+    match (&e.hash, &n.hash) {
+        (Some(a), Some(b)) => a == b,
+        _ => e.rev == n.rev,
     }
 }
 

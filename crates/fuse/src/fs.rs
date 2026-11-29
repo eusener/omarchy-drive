@@ -173,6 +173,15 @@ fn attr_of(pair: &OnDemandPair, n: &Node, uid: u32, gid: u32) -> FileAttr {
 }
 
 impl Filesystem for OnDemandFs {
+    fn init(&mut self, _req: &Request, config: &mut fuser::KernelConfig) -> std::io::Result<()> {
+        // Com O_TRUNC no open, salvar por cima de um arquivo não baixa o
+        // conteúdo antigo só para jogá-lo fora.
+        if let Err(missing) = config.add_capabilities(fuser::InitFlags::FUSE_ATOMIC_O_TRUNC) {
+            debug!("kernel sem {missing:?}");
+        }
+        Ok(())
+    }
+
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let Some(name) = name.to_str() else {
             return reply.error(Errno::ENOENT);

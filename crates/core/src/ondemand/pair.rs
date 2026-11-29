@@ -105,6 +105,9 @@ pub struct OnDemandPair {
     view: RwLock<View>,
     /// O último despejo não conseguiu voltar ao limite.
     pub cache_over_limit: AtomicBool,
+    /// A última passada falhou por falta de rede: abrir o que não está em
+    /// cache falha na hora, em vez de esperar as novas tentativas do HTTP.
+    pub offline: AtomicBool,
     /// Última cota conhecida do provedor (o `statfs` não vai à rede).
     pub quota: Mutex<Option<crate::provider::Quota>>,
     /// Sinal para o laço do par: o diário mudou (envio, status e proteção
@@ -138,6 +141,7 @@ impl OnDemandPair {
             cache_limit,
             view: RwLock::new(View::default()),
             cache_over_limit: AtomicBool::new(false),
+            offline: AtomicBool::new(false),
             quota: Mutex::new(None),
             journal_changed: tokio::sync::Notify::new(),
             on_transfer: Mutex::new(None),
@@ -262,6 +266,9 @@ impl OnDemandPair {
     /// Hidrata avisando início e fim quando há download de verdade.
     async fn hydrate_reporting(&self, n: &Node) -> FsResult<PathBuf> {
         let downloads = !n.native && !self.cache.is_fresh(n)?;
+        if downloads && self.offline.load(Ordering::Relaxed) {
+            return Err(FsError::Unavailable("sem rede".into()));
+        }
         let path = self.view().path_of(n.ino).unwrap_or_else(|| n.name.clone());
         let emit = |t: Transfer| {
             if let Some(h) = self.on_transfer.lock().unwrap().as_ref() {
@@ -274,15 +281,34 @@ impl OnDemandPair {
                 size: n.size,
             });
         }
-        let r = self
-            .cache
-            .hydrate(n)
-            .await
-            .map_err(|e| FsError::Unavailable(format!("{e:#}")));
+        let mut r = self.cache.hydrate(n).await;
+        if let Err(e) = &r
+            && format!("{e:#}").contains("hash do download não confere")
+        {
+            // O conteúdo baixado é o atual; quem pode estar atrasado é o
+            // metadado (o feed de mudanças do Drive às vezes traz a revisão
+            // nova com o hash antigo). Relê as mudanças e tenta uma vez mais.
+            tracing::info!(pair = %self.name, path = %path, "hash divergente; relendo o remoto e tentando de novo");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let refreshed = crate::remote_sync::RemoteSync {
+                provider: self.provider.as_ref(),
+                state: &self.state,
+                pair: &self.name,
+                remote_path: "",
+            }
+            .refresh(&self.root_id)
+            .await;
+            if refreshed.is_ok() {
+                self.rebuild_view()?;
+                if let Some(fresh) = self.get(n.ino) {
+                    r = self.cache.hydrate(&fresh).await;
+                }
+            }
+        }
         if downloads {
             emit(Transfer::Finished { path });
         }
-        r
+        r.map_err(|e| FsError::Unavailable(format!("{e:#}")))
     }
 
     /// Primeira escrita (ou truncamento) num item: a cópia em cache passa a
@@ -402,9 +428,29 @@ impl OnDemandPair {
 
     fn delete_node(&self, n: &Node) -> FsResult<()> {
         let files = self.view().files_under(n.ino).len() as u64;
+        // Itens que nunca chegaram ao provedor: a exclusão só anula a criação,
+        // e o conteúdo local deles não tem mais para onde ir.
+        let local_only: Vec<u64> = if n.remote_id.is_none() {
+            let v = self.view();
+            let mut all = v.files_under(n.ino);
+            all.push(n.ino);
+            all.into_iter()
+                .filter(|i| v.get(*i).is_some_and(|x| x.remote_id.is_none()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let now = now_ms();
         self.st(|s| {
             journal::push_delete(s, n.ino, n.parent, &n.name, files, now, self.max_deletes)?;
+            let pending: std::collections::HashSet<u64> =
+                journal::load(s)?.iter().map(|o| o.ino).collect();
+            for ino in &local_only {
+                if !pending.contains(ino) {
+                    let _ = std::fs::remove_file(self.cache.path(*ino));
+                    s.forget_ino(*ino)?;
+                }
+            }
             Ok(())
         })?;
         Ok(())

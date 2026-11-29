@@ -342,3 +342,23 @@ fn leitor_em_segundo_plano_nao_baixa() {
     assert_eq!(s, "ja baixada");
     assert_eq!(e.mem.downloads.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn sobrescrever_arquivo_fora_do_cache_nao_baixa() {
+    let Some(e) = env(
+        |m| m.remote_write("a.txt", b"conteudo antigo"),
+        vec![],
+        false,
+    ) else {
+        return;
+    };
+    std::fs::write(e.p("a.txt"), b"novo").unwrap();
+    assert_eq!(std::fs::read(e.p("a.txt")).unwrap(), b"novo");
+    assert_eq!(
+        e.mem.downloads.load(Ordering::SeqCst),
+        0,
+        "salvar por cima não deve baixar o conteúdo antigo"
+    );
+    e.flush();
+    assert_eq!(e.mem.remote_read("a.txt").unwrap(), b"novo");
+}

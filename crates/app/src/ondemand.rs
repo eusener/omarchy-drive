@@ -161,6 +161,21 @@ fn hook_transfers(od: &OnDemandPair, name: String, status: Arc<StatusHub>, setti
     }));
 }
 
+/// Campos do status que não dependem de rede (cache e fila), para o painel
+/// mostrar a fila mesmo offline ou com erro.
+fn local_status(od: &OnDemandPair, name: &str, status: &StatusHub) {
+    let pending = od.pending().unwrap_or(0);
+    let held = od.held_deletes().unwrap_or(0);
+    let used = od.cache.used().unwrap_or(0);
+    status.update(name, |s| {
+        s.mode = Some("on-demand".into());
+        s.pending_uploads = Some(pending);
+        s.pending_deletes = held as usize;
+        s.cache_used = Some(used);
+        s.cache_limit = Some(od.cache_limit);
+    });
+}
+
 /// Uma passada: cursor remoto, invalidação, fixados e diário. Devolve se
 /// ainda há operações no diário.
 async fn tick(r: &Running, pair: &SyncPair, status: &StatusHub) -> Result<bool> {
@@ -294,6 +309,7 @@ pub async fn pair_loop(
     };
 
     hook_transfers(&running.od, name.clone(), status.clone(), settings.clone());
+    local_status(&running.od, &name, &status);
     let mut last_quota: Option<Instant> = None;
     let mut idle_streak: u32 = 0;
     let mut notified_hold = false;
@@ -310,6 +326,7 @@ pub async fn pair_loop(
         }
         let busy = match tick(&running, &pair, &status).await {
             Ok(busy) => {
+                running.od.offline.store(false, Ordering::Relaxed);
                 status.set_account_auth(&pair.account, AuthState::Ok);
                 let held = running.od.held_deletes().unwrap_or(0);
                 if held > 0 && !notified_hold {
@@ -328,6 +345,10 @@ pub async fn pair_loop(
             }
             Err(e) => {
                 let offline = looks_offline(&e) || is_keyring_locked(&e);
+                running
+                    .od
+                    .offline
+                    .store(looks_offline(&e), Ordering::Relaxed);
                 warn!(pair = %name, "passada falhou: {e:#}");
                 if is_auth_expired(&e) {
                     status.set_account_auth(&pair.account, AuthState::Expired);
@@ -342,6 +363,7 @@ pub async fn pair_loop(
                     };
                     s.last_error = Some(format!("{e:#}"));
                 });
+                local_status(&running.od, &name, &status);
                 false
             }
         };

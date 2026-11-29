@@ -733,3 +733,96 @@ async fn download_ao_abrir_avisa_inicio_e_fim_uma_vez() {
         ]
     );
 }
+
+fn od_pair(e: &Env) -> omarchy_drive_core::ondemand::pair::OnDemandPair {
+    omarchy_drive_core::ondemand::pair::OnDemandPair::new(
+        "t".into(),
+        e.mem.clone(),
+        e.state.clone(),
+        e.cache.clone(),
+        "root".into(),
+        false,
+        50,
+        1 << 30,
+    )
+    .unwrap()
+}
+
+/// Regressão: o feed de mudanças do Drive trouxe revisão nova com o hash
+/// antigo; a abertura falhava com EIO em vez de reler o remoto.
+#[tokio::test]
+async fn metadado_atrasado_rele_o_remoto_e_abre() {
+    let e = env();
+    e.mem.remote_write("a.txt", b"v1");
+    e.refresh().await;
+    let od = od_pair(&e);
+    let ino = od.view().resolve("a.txt").unwrap();
+    // O remoto mudou e a árvore salva ainda tem a revisão e o hash antigos.
+    e.mem.remote_write("a.txt", b"v2 remoto");
+    let p = od.open_read(ino, true).await.unwrap();
+    assert_eq!(std::fs::read(p).unwrap(), b"v2 remoto");
+}
+
+/// Regressão: criar e apagar antes do envio deixava o conteúdo no cache,
+/// marcado como edição pendente, para sempre.
+#[tokio::test]
+async fn criar_e_apagar_antes_do_envio_nao_deixa_cache() {
+    let e = env();
+    e.refresh().await;
+    let od = od_pair(&e);
+    let n = od.create(ROOT_INO, "tmp.txt", false).unwrap();
+    std::fs::write(e.cache.path(n.ino), b"rascunho").unwrap();
+    od.content_changed(n.ino).unwrap();
+    od.unlink(ROOT_INO, "tmp.txt").unwrap();
+    assert!(!e.cache.path(n.ino).exists());
+    let s = e.state.lock().unwrap();
+    assert!(s.cache_get(n.ino).unwrap().is_none());
+    assert!(journal::load(&s).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn offline_conhecido_falha_na_hora_e_cache_continua_legivel() {
+    let e = env();
+    e.mem.remote_write("em-cache.txt", b"c");
+    e.mem.remote_write("fora.txt", b"f");
+    e.refresh().await;
+    let od = od_pair(&e);
+    let c = od.view().resolve("em-cache.txt").unwrap();
+    let f = od.view().resolve("fora.txt").unwrap();
+    od.open_read(c, true).await.unwrap();
+    od.offline.store(true, std::sync::atomic::Ordering::Relaxed);
+    e.mem.offline.store(true, Ordering::SeqCst);
+    let t = std::time::Instant::now();
+    assert!(od.open_read(f, true).await.is_err());
+    assert!(t.elapsed() < std::time::Duration::from_millis(200));
+    assert_eq!(e.mem.download_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read(od.open_read(c, true).await.unwrap()).unwrap(),
+        b"c"
+    );
+}
+
+/// Regressão: o Drive troca a versão depois de processar um envio, sem mudar
+/// o conteúdo; a cópia em cache era descartada e baixada de novo.
+#[tokio::test]
+async fn revisao_nova_com_mesmo_conteudo_mantem_o_cache() {
+    let e = env();
+    e.mem.remote_write("a.txt", b"igual");
+    e.refresh().await;
+    let v = e.mount_view();
+    let n = v.get(v.resolve("a.txt").unwrap()).unwrap().clone();
+    e.cache.hydrate(&n).await.unwrap();
+    {
+        let mut g = e.mem.inner.lock().unwrap();
+        let id = n.remote_id.clone().unwrap();
+        let it = &mut g.items.get_mut(&id).unwrap().0;
+        it.rev = (it.rev.parse::<u64>().unwrap() + 5).to_string();
+        g.log.push(id);
+    }
+    e.refresh().await;
+    let v = e.mount_view();
+    assert!(e.cache.invalidate_stale(&v).unwrap().is_empty());
+    assert!(e.cache.is_fresh(v.get(n.ino).unwrap()).unwrap());
+    e.cache.hydrate(v.get(n.ino).unwrap()).await.unwrap();
+    assert_eq!(e.mem.downloads.load(Ordering::SeqCst), 1);
+}
