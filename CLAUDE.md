@@ -95,5 +95,5 @@ ainda não há testes contra as APIs reais.
 ## Planejamento
 
 Mudanças maiores seguem OpenSpec (`openspec/changes/<nome>/`: proposal, design, specs, tasks).
-A mudança ativa é `proximos-passos-paridade`; use as skills `openspec-*` para propor, aplicar e
-arquivar.
+O comportamento atual está em `openspec/specs/` (11 capacidades); as mudanças concluídas ficam em
+`openspec/changes/archive/`. Use as skills `openspec-*` para propor, aplicar e arquivar.
