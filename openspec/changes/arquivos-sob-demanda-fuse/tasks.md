@@ -45,7 +45,7 @@
 ## 7. Validação real
 
 - [x] 7.1 Num par sob demanda de teste no Google Drive, conferir: navegar sem baixar, abrir (hash), editar e salvar, rename sem retransferir, apagar para a lixeira, conflito, offline (cache legível, fila enviada ao voltar) e `.gdoc` abrindo pelo `open-url`; verificar cada item pela API do provedor e corrigir defeitos com teste de regressão
-- [ ] 7.2 Repetir a bateria da 7.1 num par sob demanda do OneDrive; verificar pela API do Graph
+- [x] 7.2 Repetir a bateria da 7.1 num par sob demanda do OneDrive; verificar pela API do Graph
 - [ ] 7.3 Abrir a montagem no Nautilus com miniaturas ligadas e com o localsearch ativo, numa pasta com 500 imagens fora do cache; verificar que o cache não cresce e ajustar a lista padrão de leitores em segundo plano, se preciso
 - [ ] 7.4 Atualizar a linha do roadmap no README para ✅ e rodar `cargo test --workspace` e `cargo clippy --workspace --all-targets -- -D warnings` limpos; verificar a saída
 
