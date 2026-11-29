@@ -453,6 +453,10 @@ impl Provider for MemProvider {
                     .ok_or_else(|| anyhow::anyhow!("HTTP 404 Not Found: versão não encontrada"))?
             }
         };
+        let mut data = data;
+        if self.corrupt_download.load(Ordering::SeqCst) {
+            data.push(b'!');
+        }
         std::fs::write(dest, data)?;
         Ok(())
     }

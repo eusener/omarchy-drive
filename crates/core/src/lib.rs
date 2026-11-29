@@ -8,6 +8,7 @@ pub mod fsutil;
 pub mod hash;
 pub mod http;
 pub mod ignore;
+pub mod locate;
 pub mod model;
 pub mod oauth;
 pub mod ondemand;
@@ -21,6 +22,7 @@ pub mod status;
 pub mod token_store;
 pub mod trash;
 pub mod tree;
+pub mod versions;
 
 pub use model::*;
 pub use provider::{ChangeBatch, Provider, Quota};

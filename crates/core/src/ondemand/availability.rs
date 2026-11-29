@@ -27,6 +27,8 @@ pub enum Availability {
     Pinned,
     /// Alteração local ainda não enviada.
     Syncing,
+    /// Espelho: no disco e em dia com o provedor.
+    Synced,
 }
 
 impl Availability {
@@ -36,6 +38,7 @@ impl Availability {
             Availability::Offline => "offline",
             Availability::Pinned => "pinned",
             Availability::Syncing => "syncing",
+            Availability::Synced => "synced",
         }
     }
 }
