@@ -30,6 +30,7 @@ function parse(text) {
     pairs.push({
       name: str(names[i]),
       provider: str(p.provider),
+      account: str(p.account),
       local: str(p.local),
       state: state(p.state),
       lastSync: str(p.last_sync),
@@ -46,7 +47,9 @@ function parse(text) {
       cacheLimit: num(p.cache_limit),
       pendingUploads: num(p.pending_uploads),
       // Listagem completa em andamento (-1 = nenhuma).
-      listing: typeof p.listing === "number" && isFinite(p.listing) && p.listing >= 0 ? p.listing : -1
+      listing: typeof p.listing === "number" && isFinite(p.listing) && p.listing >= 0 ? p.listing : -1,
+      // Troca de modo em andamento: "mirror", "on-demand" ou "".
+      switching: p.switching === "mirror" || p.switching === "on-demand" ? p.switching : ""
     })
   }
   // Contas: só existem a partir do status.json versão 2.
@@ -100,11 +103,76 @@ function glyph(overall, running) {
   }
 }
 
+var MAX_ITEMS = 500
+var AVAIL = ["cloud", "offline", "pinned", "syncing"]
+
+// Saída de `omarchy-drive ls --json` (dado não confiável).
+function parseListing(text) {
+  var doc
+  try { doc = JSON.parse(text) } catch (e) { return null }
+  if (!doc || typeof doc !== "object" || !doc.listing || typeof doc.listing !== "object") return null
+  var l = doc.listing
+  var raw = Array.isArray(l.items) ? l.items.slice(0, MAX_ITEMS) : []
+  var items = []
+  for (var i = 0; i < raw.length; i++) {
+    var it = raw[i]
+    if (!it || typeof it !== "object") continue
+    var name = str(it.name)
+    if (name === "" || name.indexOf("/") >= 0 || name === "." || name === "..") continue
+    items.push({
+      name: name,
+      dir: it.dir === true,
+      size: num(it.size),
+      state: AVAIL.indexOf(it.state) >= 0 ? it.state : "cloud"
+    })
+  }
+  return {
+    pair: str(doc.pair),
+    path: str(l.path),
+    state: AVAIL.indexOf(l.state) >= 0 ? l.state : "cloud",
+    total: Math.max(num(l.total), items.length),
+    items: items
+  }
+}
+
+// Saída de `omarchy-drive pair mode ... --dry-run --json`.
+function parseEstimate(text) {
+  var e
+  try { e = JSON.parse(text) } catch (err) { return null }
+  if (!e || typeof e !== "object" || (e.to !== "mirror" && e.to !== "on-demand")) return null
+  return {
+    to: e.to,
+    reuseFiles: num(e.reuse_files),
+    reuseBytes: num(e.reuse_bytes),
+    downloadFiles: num(e.download_files),
+    downloadBytes: num(e.download_bytes),
+    freeBytes: num(e.free_bytes),
+    neededBytes: num(e.needed_bytes),
+    fits: e.fits === true
+  }
+}
+
+// Ícone (Nerd Font) de cada estado de disponibilidade.
+function stateGlyph(state, dir) {
+  if (state === "syncing") return "\u{F0552}"
+  if (state === "pinned") return "\u{F0403}"
+  if (state === "offline") return "\u{F05E0}"
+  return dir ? "\u{F024B}" : "\u{F0163}"
+}
+
+// Caminho absoluto dentro da pasta do par.
+function joinPath(base, rel) {
+  if (!rel) return base
+  return base.replace(/\/+$/, "") + "/" + rel
+}
+
 // Par padrão de uma conta sem pares: Google em espelho (~/GoogleDrive),
 // OneDrive sob demanda (~/OneDrive). Nome e pasta ganham o nome da conta se
 // já estiverem em uso por outro par.
-function defaultPair(acc, pairs) {
+function defaultPair(acc, pairs, mode) {
   var gd = acc.provider === "gdrive"
+  // Modo escolhido no painel; sem escolha, Google em espelho e OneDrive sob demanda.
+  var onDemand = mode === "on-demand" || (mode !== "mirror" && !gd)
   var name = gd ? "drive" : "onedrive"
   var dir = gd ? "GoogleDrive" : "OneDrive"
   var nameUsed = false, dirUsed = false
@@ -116,8 +184,8 @@ function defaultPair(acc, pairs) {
   if (nameUsed) name = name + "-" + acc.name
   if (dirUsed) dir = dir + "-" + acc.name
   var args = ["pair", "add", name, "--account", acc.name, "--local", "~/" + dir]
-  if (!gd) args.push("--on-demand")
-  return { args: args, local: "~/" + dir, onDemand: !gd }
+  if (onDemand) args.push("--on-demand")
+  return { args: args, local: "~/" + dir, onDemand: onDemand }
 }
 
 function humanBytes(bytes, formatNumber) {

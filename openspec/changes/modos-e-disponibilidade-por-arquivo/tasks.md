@@ -22,11 +22,11 @@
 
 ## 4. Painel
 
-- [ ] 4.1 Criar `CliCall.qml` (`Process` + `StdioCollector`), as validações de `ls --json` e `pair mode --dry-run --json` no `Model.js` e o `install.sh` copiando `*.qml`; verificar com testes do `Model.js` no node (saídas válidas, truncadas e maliciosas) e `qmllint`
-- [ ] 4.2 Separar o painel em `PairCard.qml` (modo, conta, estado, barra de cache, pendências, ações) e `AccountRow.qml` ("Adicionar pasta" com escolha de modo, padrão sob demanda, pasta sugerida); verificar com `qmllint` e o painel real com um par espelho e um sob demanda
-- [ ] 4.3 Criar `PairSettings.qml` (modo com confirmação mostrando a estimativa, limite do cache, "Liberar espaço", "Manter tudo offline", remover com confirmação, mensagem de recusa no cartão); verificar no painel real ajustando o limite e simulando a troca de modo
-- [ ] 4.4 Criar `FileBrowser.qml` (caminho clicável, lista até 500 itens com aviso do restante, ícone de estado, tamanho, ação por item, releitura depois da ação); verificar no painel real navegando no par `onedrive`, fixando e liberando um arquivo
-- [ ] 4.5 Adicionar as strings novas em `i18n/pt-BR.json` e `i18n/en.json`; verificar o painel nos dois idiomas e `jq empty` nos arquivos
+- [x] 4.1 Criar `CliCall.qml` (`Process` + `StdioCollector`), as validações de `ls --json` e `pair mode --dry-run --json` no `Model.js` e o `install.sh` copiando `*.qml`; verificar com testes do `Model.js` no node (saídas válidas, truncadas e maliciosas) e `qmllint`
+- [x] 4.2 Separar o painel em `PairCard.qml` (modo, conta, estado, barra de cache, pendências, ações) e `AccountRow.qml` ("Adicionar pasta" com escolha de modo, padrão sob demanda, pasta sugerida); verificar com `qmllint` e o painel real com um par espelho e um sob demanda
+- [x] 4.3 Criar `PairSettings.qml` (modo com confirmação mostrando a estimativa, limite do cache, "Liberar espaço", "Manter tudo offline", remover com confirmação, mensagem de recusa no cartão); verificar no painel real ajustando o limite e simulando a troca de modo
+- [x] 4.4 Criar `FileBrowser.qml` (caminho clicável, lista até 500 itens com aviso do restante, ícone de estado, tamanho, ação por item, releitura depois da ação); verificar no painel real navegando no par `onedrive`, fixando e liberando um arquivo
+- [x] 4.5 Adicionar as strings novas em `i18n/pt-BR.json` e `i18n/en.json`; verificar o painel nos dois idiomas e `jq empty` nos arquivos
 
 ## 5. Validação real
 

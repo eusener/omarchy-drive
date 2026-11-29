@@ -31,6 +31,15 @@ Panel {
   property real nowMs: Date.now()
   // Conta aguardando confirmação para desconectar.
   property string confirmRemove: ""
+  // Par com a área "Configurar" aberta.
+  property string expanded: ""
+  // Mensagens por par (ex.: troca de modo recusada).
+  property var messages: ({})
+  // Tela atual: "pairs" ou "files" (navegador do par sob demanda `browsePair`).
+  property string view: "pairs"
+  property var browsePair: null
+  // Traduções acessíveis aos componentes (PairCard, FileBrowser...).
+  readonly property var tr: strings
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
@@ -70,6 +79,8 @@ Panel {
   }
 
   function run(args) {
+    // Registrado no log do shell: ajuda a diagnosticar ações do painel.
+    console.log("omarchy-drive: " + args.join(" "))
     Quickshell.execDetached([root.cli].concat(args))
   }
 
@@ -87,9 +98,13 @@ Panel {
     confirmRemove = ""
     run(["account", "remove", name, "--with-pairs"])
   }
-  function addDefaultPair(acc) {
-    run(Model.defaultPair(acc, pairs).args)
+  function accountLabel(name) {
+    for (var i = 0; i < accounts.length; i++)
+      if (accounts[i].name === name) return accounts[i].label !== "" ? accounts[i].label : name
+    return name
   }
+  function openFiles(pair) { browsePair = pair; view = "files" }
+  function closeFiles() { view = "pairs"; browsePair = null }
 
   function relativeTime(iso) {
     if (!iso) return ""
@@ -165,7 +180,7 @@ Panel {
     open: root.opened
     focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(380))
-    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(560))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(640))
 
     content: PanelKeyCatcher {
       implicitHeight: column.implicitHeight
@@ -233,204 +248,57 @@ Panel {
           }
 
           PlainLabel {
-            visible: !root.running || root.pairs.length === 0
+            visible: root.view === "pairs" && (!root.running || root.pairs.length === 0)
             text: root.running ? strings.t("noPairs") : strings.t("stoppedHint")
             color: root.dim
           }
 
           Repeater {
-            model: root.pairs
-
-            Column {
+            model: root.view === "pairs" ? root.pairs : []
+            PairCard {
               required property var modelData
+              ctx: root
+              pair: modelData
               width: column.width
-              spacing: Style.spacing.labelGap
-
-              PanelSeparator { foreground: root.foreground }
-
-              Row {
-                width: parent.width
-                spacing: Style.space(8)
-                PlainLabel {
-                  width: parent.width - openButton.width - Style.space(8)
-                  text: modelData.name + "  ·  " + modelData.provider + "  ·  " + root.stateText(modelData.state)
-                  color: modelData.state === "auth_expired" ? root.urgent : root.foreground
-                  font.bold: true
-                }
-                PanelActionButton {
-                  id: openButton
-                  iconText: "\u{F0770}"
-                  tooltipText: strings.t("openFolder")
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  onClicked: root.run(["open", modelData.name])
-                }
-              }
-              PlainLabel { text: modelData.local; color: root.dim }
-              PlainLabel {
-                visible: modelData.lastSync !== ""
-                text: strings.t("lastSync").arg(root.relativeTime(modelData.lastSync))
-                color: root.dim
-              }
-              PlainLabel {
-                visible: modelData.queued > 0
-                text: strings.tn("queued", modelData.queued).arg(Commons.I18n.formatNumber(modelData.queued))
-                  + (modelData.active.length > 0 ? "  ·  " + modelData.active.join(", ") : "")
-                color: root.foreground
-              }
-              PlainLabel {
-                visible: modelData.quotaTotal > 0
-                text: strings.t("storage")
-                  .arg(Model.humanBytes(modelData.quotaUsed, Commons.I18n.formatNumber))
-                  .arg(Model.humanBytes(modelData.quotaTotal, Commons.I18n.formatNumber))
-                color: root.dim
-              }
-              PlainLabel {
-                visible: modelData.listing >= 0
-                text: strings.t("listing").arg(Commons.I18n.formatNumber(modelData.listing))
-                color: root.foreground
-              }
-              PlainLabel {
-                visible: modelData.onDemand
-                text: strings.t("onDemandCache")
-                  .arg(Model.humanBytes(modelData.cacheUsed, Commons.I18n.formatNumber))
-                  .arg(Model.humanBytes(modelData.cacheLimit, Commons.I18n.formatNumber))
-                color: root.dim
-              }
-              PlainLabel {
-                visible: modelData.onDemand && modelData.pendingUploads > 0
-                text: strings.tn("pendingUploads", modelData.pendingUploads).arg(Commons.I18n.formatNumber(modelData.pendingUploads))
-                color: root.foreground
-              }
-              PlainLabel {
-                visible: modelData.pendingDeletes > 0
-                text: strings.tn("heldDeletes", modelData.pendingDeletes).arg(Commons.I18n.formatNumber(modelData.pendingDeletes))
-                color: root.urgent
-              }
-              PlainLabel {
-                visible: modelData.conflicts > 0
-                text: strings.tn("conflicts", modelData.conflicts).arg(Commons.I18n.formatNumber(modelData.conflicts))
-                color: root.urgent
-              }
-              PlainLabel {
-                visible: modelData.lastError !== "" && modelData.state !== "auth_expired"
-                  && (modelData.state === "error" || modelData.state === "offline")
-                text: modelData.lastError
-                color: root.urgent
-              }
             }
           }
 
+          // ---- Arquivos (navegador do par sob demanda) -------------------
+          FileBrowser {
+            visible: root.view === "files"
+            width: column.width
+            ctx: root
+            pair: root.view === "files" ? root.browsePair : null
+          }
+
           // ---- Contas ---------------------------------------------------
-          PanelSeparator { foreground: root.foreground }
+          PanelSeparator { visible: root.view === "pairs"; foreground: root.foreground }
           PanelSectionHeader {
+            visible: root.view === "pairs"
             text: strings.t("accounts")
             foreground: root.foreground
             fontFamily: root.fontFamily
           }
 
           PlainLabel {
-            visible: root.running && root.accountsKnown && root.accounts.length === 0
+            visible: root.view === "pairs" && root.running && root.accountsKnown && root.accounts.length === 0
             text: strings.t("noAccounts")
             color: root.dim
           }
 
           Repeater {
-            model: root.running ? root.accounts : []
-
-            Column {
+            model: root.running && root.view === "pairs" ? root.accounts : []
+            AccountRow {
               required property var modelData
+              ctx: root
+              account: modelData
               width: column.width
-              spacing: Style.space(6)
-
-              Row {
-                width: parent.width
-                spacing: Style.space(4)
-                PlainLabel {
-                  width: parent.width - removeButton.width - Style.space(4)
-                  text: (modelData.label !== "" ? modelData.label : modelData.name) + "  ·  " + modelData.provider
-                    + (modelData.expired ? "  ·  " + strings.t("accountExpired") : "")
-                  color: modelData.expired ? root.urgent : root.foreground
-                }
-                PanelActionButton {
-                  id: removeButton
-                  iconText: "\u{F0343}"
-                  tooltipText: strings.t("disconnect")
-                  foreground: root.foreground
-                  hoverColor: root.urgent
-                  fontFamily: root.fontFamily
-                  onClicked: root.confirmRemove = root.confirmRemove === modelData.name ? "" : modelData.name
-                }
-              }
-
-              Button {
-                visible: modelData.expired
-                text: strings.t("reauth")
-                iconText: "\u{F0306}"
-                enabled: !root.authorizing
-                foreground: root.foreground
-                bordered: true
-                horizontalPadding: 8
-                verticalPadding: 3
-                iconSize: Style.font.bodySmall
-                fontSize: Style.font.bodySmall
-                onClicked: root.reauth(modelData.name)
-              }
-
-              // Conta sem nenhuma pasta: um clique cria o par padrão (OneDrive
-              // sob demanda, para não baixar o drive inteiro).
-              Button {
-                readonly property var plan: Model.defaultPair(modelData, root.pairs)
-                visible: root.running && modelData.pairs.length === 0 && !modelData.expired
-                text: (plan.onDemand ? strings.t("defaultPairOnDemand") : strings.t("defaultPair")).arg(plan.local)
-                iconText: "\u{F04E6}"
-                foreground: root.foreground
-                bordered: true
-                horizontalPadding: 8
-                verticalPadding: 3
-                iconSize: Style.font.bodySmall
-                fontSize: Style.font.bodySmall
-                onClicked: root.addDefaultPair(modelData)
-              }
-
-              // Confirmação inline antes de desconectar.
-              Column {
-                visible: root.confirmRemove === modelData.name
-                width: parent.width
-                spacing: Style.space(6)
-                PlainLabel {
-                  text: modelData.pairs.length > 0
-                    ? strings.t("confirmDisconnectPairs").arg(modelData.label || modelData.name).arg(modelData.pairs.join(", "))
-                    : strings.t("confirmDisconnect").arg(modelData.label || modelData.name)
-                  color: root.urgent
-                }
-                Row {
-                  spacing: Style.space(6)
-                  Button {
-                    text: strings.t("confirm")
-                    foreground: root.urgent
-                    bordered: true
-                    horizontalPadding: 8
-                    verticalPadding: 3
-                    fontSize: Style.font.bodySmall
-                    onClicked: root.disconnect(modelData.name)
-                  }
-                  Button {
-                    text: strings.t("cancel")
-                    foreground: root.foreground
-                    horizontalPadding: 8
-                    verticalPadding: 3
-                    fontSize: Style.font.bodySmall
-                    onClicked: root.confirmRemove = ""
-                  }
-                }
-              }
             }
           }
 
           // Progresso do login.
           Row {
-            visible: root.authorizing
+            visible: root.authorizing && root.view === "pairs"
             width: parent.width
             spacing: Style.space(8)
             PlainLabel {
@@ -456,6 +324,7 @@ Panel {
           }
 
           Flow {
+            visible: root.view === "pairs"
             width: parent.width
             spacing: Style.space(6)
             Button {

@@ -18,7 +18,7 @@ install -Dm644 packaging/omarchy-drive.service "$HOME/.config/systemd/user/omarc
 
 plugin="$HOME/.config/omarchy/plugins/omarchy-drive.status"
 mkdir -p "$plugin/i18n"
-cp shell-plugin/manifest.json shell-plugin/Panel.qml shell-plugin/Model.js "$plugin/"
+cp shell-plugin/manifest.json shell-plugin/*.qml shell-plugin/Model.js "$plugin/"
 cp shell-plugin/i18n/*.json "$plugin/i18n/"
 
 # Atalhos .gdoc/.gsheet/...: tipo MIME próprio e abertura no navegador.

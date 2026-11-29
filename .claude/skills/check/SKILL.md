@@ -30,7 +30,8 @@ quando um passo falhar, para entregar o quadro completo de uma vez.
 
 4. **Widget QML**
    ```bash
-   /usr/lib/qt6/bin/qmllint --unqualified disable shell-plugin/*.qml
+   /usr/lib/qt6/bin/qmllint --unqualified disable --import disable shell-plugin/*.qml
+   node shell-plugin/tests/model.test.js
    ```
    O módulo do Quickshell/Omarchy não é resolvido fora da barra, então avisos de acesso não
    qualificado são ruído e ficam desligados. Considere só erros e avisos de outros tipos.
