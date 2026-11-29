@@ -4,6 +4,7 @@
 
 pub mod cache;
 pub mod journal;
+pub mod pair;
 pub mod store;
 pub mod view;
 pub mod writeback;

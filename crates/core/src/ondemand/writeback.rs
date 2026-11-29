@@ -85,11 +85,23 @@ impl Writeback {
     /// Operações que podem rodar agora, em ordem.
     fn runnable(&self, ops: &[Op], now: i64) -> Vec<Op> {
         let mut busy: HashSet<u64> = HashSet::new();
+        // Pastas ainda por criar no provedor: nada pode entrar nelas antes,
+        // mesmo que a operação tenha sido registrada antes (um arquivo criado
+        // e depois movido para uma pasta nova, por exemplo).
+        let creating: HashSet<u64> = ops
+            .iter()
+            .filter(|o| matches!(o.op, ViewOp::Create { .. }))
+            .map(|o| o.ino)
+            .collect();
         let mut out = Vec::new();
         for o in ops {
             let mut deps = vec![o.ino];
             if let ViewOp::Create { parent, .. } | ViewOp::Move { parent, .. } = &o.op {
                 deps.push(*parent);
+                if *parent != o.ino && creating.contains(parent) {
+                    busy.insert(o.ino);
+                    continue;
+                }
             }
             let content = matches!(
                 o.op,

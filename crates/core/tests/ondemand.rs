@@ -561,3 +561,67 @@ async fn edicao_orfa_da_queda_vira_conflito() {
         .expect("cópia de conflito");
     assert_eq!(e.mem.remote_read(&copia).unwrap(), b"meio salvo");
 }
+
+#[tokio::test]
+async fn arquivo_movido_para_pasta_nova_espera_a_pasta() {
+    let e = env();
+    e.refresh().await;
+    let (arq, pasta) = {
+        let s = e.state.lock().unwrap();
+        let arq = s.ino_for_pending("a").unwrap();
+        let pasta = s.ino_for_pending("p").unwrap();
+        // O arquivo foi criado primeiro e só depois movido para a pasta nova:
+        // a criação dele (anterior no diário) aponta para a pasta.
+        journal::push(
+            &s,
+            arq,
+            ViewOp::Create {
+                parent: ROOT_INO,
+                name: "n.txt".into(),
+                is_dir: false,
+                size: 1,
+                mtime_ms: 1,
+            },
+            None,
+            0,
+            0,
+        )
+        .unwrap();
+        journal::push(
+            &s,
+            pasta,
+            ViewOp::Create {
+                parent: ROOT_INO,
+                name: "Nova".into(),
+                is_dir: true,
+                size: 0,
+                mtime_ms: 1,
+            },
+            None,
+            0,
+            0,
+        )
+        .unwrap();
+        journal::push(
+            &s,
+            arq,
+            ViewOp::Move {
+                parent: pasta,
+                name: "n.txt".into(),
+            },
+            None,
+            0,
+            0,
+        )
+        .unwrap();
+        (arq, pasta)
+    };
+    std::fs::write(e.cache.path(arq), b"x").unwrap();
+    let wb = e.writeback(4);
+    let r = wb.run_round().await.unwrap();
+    assert_eq!((r.done, r.failed), (1, 0), "só a pasta pode ir primeiro");
+    let r = wb.run_round().await.unwrap();
+    assert_eq!((r.done, r.failed), (1, 0));
+    assert_eq!(e.mem.remote_read("Nova/n.txt").unwrap(), b"x");
+    let _ = pasta;
+}

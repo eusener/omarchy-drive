@@ -345,6 +345,13 @@ impl State {
         Ok(())
     }
 
+    /// "Sincronizar agora": operações em espera (estabilidade ou recuo) podem
+    /// rodar já. Exclusões retidas continuam retidas.
+    pub fn ops_expedite(&self) -> Result<()> {
+        self.conn.execute("UPDATE od_ops SET next_try = 0", [])?;
+        Ok(())
+    }
+
     /// Na partida: nada está em execução (o processo anterior morreu).
     pub fn ops_reset_running(&self) -> Result<()> {
         self.conn.execute("UPDATE od_ops SET running = 0", [])?;

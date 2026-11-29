@@ -1,0 +1,480 @@
+//! Fachada de um par sob demanda: o que o sistema de arquivos FUSE chama.
+//! Traduz criar, gravar, renomear e apagar em operações do diário e mantém a
+//! visão em memória atualizada. Sem FUSE aqui: testável com o provedor em
+//! memória.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+
+use anyhow::{Context, Result};
+
+use super::ROOT_INO;
+use super::cache::ContentCache;
+use super::journal::{self, Pushed};
+use super::store::CacheEntry;
+use super::view::{Node, View, ViewOp};
+use crate::engine::now_ms;
+use crate::model::join;
+use crate::provider::Provider;
+use crate::state::State;
+
+/// Gravações esperam este tempo sem novas escritas antes de serem enviadas.
+pub const QUIET_MS: i64 = 2000;
+
+/// Erros de sistema de arquivos (o FUSE converte em errno).
+#[derive(Debug)]
+pub enum FsError {
+    NotFound,
+    Exists,
+    NotEmpty,
+    NotDir,
+    IsDir,
+    ReadOnly,
+    InvalidName(String),
+    /// Conteúdo indisponível (sem rede, hash divergente, leitor em segundo plano).
+    Unavailable(String),
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for FsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FsError::NotFound => f.write_str("não encontrado"),
+            FsError::Exists => f.write_str("já existe"),
+            FsError::NotEmpty => f.write_str("pasta não está vazia"),
+            FsError::NotDir => f.write_str("não é uma pasta"),
+            FsError::IsDir => f.write_str("é uma pasta"),
+            FsError::ReadOnly => f.write_str("par somente leitura"),
+            FsError::InvalidName(m) => write!(f, "nome inválido: {m}"),
+            FsError::Unavailable(m) => write!(f, "conteúdo indisponível: {m}"),
+            FsError::Other(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl From<anyhow::Error> for FsError {
+    fn from(e: anyhow::Error) -> Self {
+        FsError::Other(e)
+    }
+}
+
+pub type FsResult<T> = std::result::Result<T, FsError>;
+
+pub struct OnDemandPair {
+    pub name: String,
+    pub provider: Arc<dyn Provider>,
+    pub state: Arc<Mutex<State>>,
+    pub cache: Arc<ContentCache>,
+    pub root_id: String,
+    pub download_only: bool,
+    pub max_deletes: usize,
+    pub cache_limit: u64,
+    view: RwLock<View>,
+    /// O último despejo não conseguiu voltar ao limite.
+    pub cache_over_limit: AtomicBool,
+    /// Última cota conhecida do provedor (o `statfs` não vai à rede).
+    pub quota: Mutex<Option<crate::provider::Quota>>,
+    seq: AtomicU64,
+}
+
+impl OnDemandPair {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        name: String,
+        provider: Arc<dyn Provider>,
+        state: Arc<Mutex<State>>,
+        cache: Arc<ContentCache>,
+        root_id: String,
+        download_only: bool,
+        max_deletes: usize,
+        cache_limit: u64,
+    ) -> Result<Self> {
+        let p = Self {
+            name,
+            provider,
+            state,
+            cache,
+            root_id,
+            download_only,
+            max_deletes,
+            cache_limit,
+            view: RwLock::new(View::default()),
+            cache_over_limit: AtomicBool::new(false),
+            quota: Mutex::new(None),
+            seq: AtomicU64::new(0),
+        };
+        p.rebuild_view()?;
+        Ok(p)
+    }
+
+    fn st<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        f(&mut self.state.lock().unwrap())
+    }
+
+    /// Remonta a visão a partir da árvore remota salva e do diário.
+    pub fn rebuild_view(&self) -> Result<()> {
+        let v = self.st(|s| {
+            let items = s.load_remote()?;
+            let mut with_ino = Vec::with_capacity(items.len());
+            for i in items {
+                if i.id == self.root_id {
+                    continue;
+                }
+                with_ino.push((s.ino_for_remote(&i.id)?, i));
+            }
+            Ok(View::build(&self.root_id, with_ino, &journal::view_ops(s)?))
+        })?;
+        *self.view.write().unwrap() = v;
+        Ok(())
+    }
+
+    pub fn view(&self) -> RwLockReadGuard<'_, View> {
+        self.view.read().unwrap()
+    }
+
+    pub fn get(&self, ino: u64) -> Option<Node> {
+        self.view().get(ino).cloned()
+    }
+
+    pub fn lookup(&self, parent: u64, name: &str) -> Option<Node> {
+        self.view().lookup(parent, name).cloned()
+    }
+
+    pub fn children(&self, ino: u64) -> Vec<Node> {
+        self.view().children(ino).into_iter().cloned().collect()
+    }
+
+    fn writable(&self) -> FsResult<()> {
+        if self.download_only {
+            return Err(FsError::ReadOnly);
+        }
+        Ok(())
+    }
+
+    fn dir(&self, ino: u64) -> FsResult<Node> {
+        let n = self.get(ino).ok_or(FsError::NotFound)?;
+        if !n.is_dir {
+            return Err(FsError::NotDir);
+        }
+        Ok(n)
+    }
+
+    /// Tamanho e data do arquivo de cache (o que a visão mostra para itens
+    /// com conteúdo local).
+    fn local_attrs(&self, ino: u64) -> (u64, i64) {
+        match std::fs::metadata(self.cache.path(ino)) {
+            Ok(md) => (
+                md.len(),
+                md.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or_else(now_ms),
+            ),
+            Err(_) => (0, now_ms()),
+        }
+    }
+
+    // ---- leitura ----
+
+    /// Garante o conteúdo no disco para leitura. `allow_download` falso
+    /// (leitores em segundo plano) só serve o que já está em cache.
+    pub async fn open_read(&self, ino: u64, allow_download: bool) -> FsResult<PathBuf> {
+        let n = self.get(ino).ok_or(FsError::NotFound)?;
+        if n.is_dir {
+            return Err(FsError::IsDir);
+        }
+        if !allow_download && !n.native && !self.cache.is_fresh(&n)? {
+            return Err(FsError::Unavailable(
+                "leitor em segundo plano não baixa arquivos".into(),
+            ));
+        }
+        let p = self
+            .cache
+            .hydrate(&n)
+            .await
+            .map_err(|e| FsError::Unavailable(format!("{e:#}")))?;
+        if !n.native {
+            let prot = self.cache.pinned_files(&self.view())?;
+            let ev = self.cache.evict(self.cache_limit, &prot)?;
+            self.cache_over_limit
+                .store(ev.over_limit, Ordering::Relaxed);
+        }
+        Ok(p)
+    }
+
+    // ---- escrita ----
+
+    /// Abre para escrita: garante o conteúdo (a menos que vá truncar).
+    pub async fn open_write(&self, ino: u64, truncate: bool) -> FsResult<PathBuf> {
+        self.writable()?;
+        let n = self.get(ino).ok_or(FsError::NotFound)?;
+        if n.is_dir {
+            return Err(FsError::IsDir);
+        }
+        if n.native {
+            // Atalhos de documentos nativos não têm conteúdo editável.
+            return Err(FsError::ReadOnly);
+        }
+        let path = self.cache.path(ino);
+        if truncate || (n.remote_id.is_none() && path.exists()) {
+            if !path.exists() {
+                std::fs::write(&path, b"").map_err(|e| FsError::Other(e.into()))?;
+            }
+            return Ok(path);
+        }
+        self.cache
+            .hydrate(&n)
+            .await
+            .map_err(|e| FsError::Unavailable(format!("{e:#}")))
+    }
+
+    /// Primeira escrita (ou truncamento) num item: a cópia em cache passa a
+    /// ser a única daquela versão e guarda a revisão em que se baseou.
+    pub fn begin_write(&self, ino: u64) -> FsResult<()> {
+        self.writable()?;
+        let n = self.get(ino).ok_or(FsError::NotFound)?;
+        let (size, _) = self.local_attrs(ino);
+        self.st(|s| {
+            let e = s.cache_get(ino)?;
+            if e.as_ref().is_some_and(|e| e.dirty) {
+                return Ok(());
+            }
+            s.cache_put(&CacheEntry {
+                ino,
+                rev: e.as_ref().and_then(|e| e.rev.clone()).or(n.rev.clone()),
+                hash: None,
+                size,
+                last_access: now_ms(),
+                dirty: true,
+                base_rev: n.rev.clone(),
+            })
+        })?;
+        Ok(())
+    }
+
+    /// Conteúdo local mudou (escrita fechada, fsync, truncamento): registra a
+    /// gravação no diário, adiada pelo período de estabilidade.
+    pub fn content_changed(&self, ino: u64) -> FsResult<()> {
+        self.writable()?;
+        let n = self.get(ino).ok_or(FsError::NotFound)?;
+        let (size, mtime_ms) = self.local_attrs(ino);
+        let now = now_ms();
+        self.st(|s| {
+            if let Some(mut e) = s.cache_get(ino)? {
+                e.size = size;
+                e.last_access = now;
+                s.cache_put(&e)?;
+            }
+            let base = s.cache_get(ino)?.and_then(|e| e.base_rev).or(n.rev.clone());
+            journal::push(
+                s,
+                ino,
+                ViewOp::Write { size, mtime_ms },
+                base.as_deref(),
+                now,
+                now + QUIET_MS,
+            )?;
+            Ok(())
+        })?;
+        self.rebuild_view()?;
+        Ok(())
+    }
+
+    fn check_name(&self, parent: u64, name: &str) -> FsResult<()> {
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return Err(FsError::InvalidName(name.to_string()));
+        }
+        let rel = join(&self.view().path_of(parent).unwrap_or_default(), name);
+        self.provider
+            .validate_name(&rel)
+            .map_err(FsError::InvalidName)
+    }
+
+    fn pending_key(&self) -> String {
+        format!(
+            "{}-{}-{}",
+            now_ms(),
+            std::process::id(),
+            self.seq.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// Cria arquivo ou pasta. O item aparece na hora; o envio vem depois.
+    pub fn create(&self, parent: u64, name: &str, is_dir: bool) -> FsResult<Node> {
+        self.writable()?;
+        self.dir(parent)?;
+        if self.lookup(parent, name).is_some() {
+            return Err(FsError::Exists);
+        }
+        self.check_name(parent, name)?;
+        let now = now_ms();
+        let key = self.pending_key();
+        let ino = self.st(|s| {
+            let ino = s.ino_for_pending(&key)?;
+            if !is_dir {
+                std::fs::write(self.cache.path(ino), b"")?;
+                s.cache_put(&CacheEntry {
+                    ino,
+                    rev: None,
+                    hash: None,
+                    size: 0,
+                    last_access: now,
+                    dirty: true,
+                    base_rev: None,
+                })?;
+            }
+            journal::push(
+                s,
+                ino,
+                ViewOp::Create {
+                    parent,
+                    name: name.to_string(),
+                    is_dir,
+                    size: 0,
+                    mtime_ms: now,
+                },
+                None,
+                now,
+                if is_dir { now } else { now + QUIET_MS },
+            )?;
+            Ok(ino)
+        })?;
+        self.rebuild_view()?;
+        self.get(ino).ok_or(FsError::NotFound)
+    }
+
+    fn delete_node(&self, n: &Node) -> FsResult<()> {
+        let files = self.view().files_under(n.ino).len() as u64;
+        let now = now_ms();
+        self.st(|s| {
+            journal::push_delete(s, n.ino, n.parent, &n.name, files, now, self.max_deletes)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn unlink(&self, parent: u64, name: &str) -> FsResult<()> {
+        self.writable()?;
+        let n = self.lookup(parent, name).ok_or(FsError::NotFound)?;
+        if n.is_dir {
+            return Err(FsError::IsDir);
+        }
+        self.delete_node(&n)?;
+        self.rebuild_view()?;
+        Ok(())
+    }
+
+    pub fn rmdir(&self, parent: u64, name: &str) -> FsResult<()> {
+        self.writable()?;
+        let n = self.lookup(parent, name).ok_or(FsError::NotFound)?;
+        if !n.is_dir {
+            return Err(FsError::NotDir);
+        }
+        if !self.children(n.ino).is_empty() {
+            return Err(FsError::NotEmpty);
+        }
+        self.delete_node(&n)?;
+        self.rebuild_view()?;
+        Ok(())
+    }
+
+    /// Rename/move. Um destino existente é substituído (como no POSIX): ele
+    /// vai para a lixeira, a menos que seja o padrão de editor (temporário
+    /// novo por cima do original), que vira gravação no original.
+    /// Devolve o inode que ficou no destino.
+    pub fn rename(&self, parent: u64, name: &str, newparent: u64, newname: &str) -> FsResult<u64> {
+        self.writable()?;
+        let src = self.lookup(parent, name).ok_or(FsError::NotFound)?;
+        self.dir(newparent)?;
+        if parent == newparent && name == newname {
+            return Ok(src.ino);
+        }
+        self.check_name(newparent, newname)?;
+        if let Some(dst) = self.lookup(newparent, newname) {
+            if dst.is_dir != src.is_dir {
+                return Err(if dst.is_dir {
+                    FsError::IsDir
+                } else {
+                    FsError::NotDir
+                });
+            }
+            if dst.is_dir && !self.children(dst.ino).is_empty() {
+                return Err(FsError::NotEmpty);
+            }
+            self.delete_node(&dst)?;
+        }
+        let now = now_ms();
+        let pushed = self.st(|s| {
+            journal::push(
+                s,
+                src.ino,
+                ViewOp::Move {
+                    parent: newparent,
+                    name: newname.to_string(),
+                },
+                None,
+                now,
+                now,
+            )
+        })?;
+        let mut result = src.ino;
+        if let Pushed::Merged { from, into } = pushed {
+            // Padrão de editor: o temporário (`from`) toma o lugar do original
+            // (`into`) e herda o id remoto dele. O inode que fica é o do
+            // temporário, porque é a ele que o kernel ligou o nome depois do
+            // rename; o conteúdo vira uma gravação no item original.
+            let (remote_id, base) = self.st(|s| {
+                let id = s.remote_of_ino(into)?.context("original sem id remoto")?;
+                let rev = s.remote_item(&id)?.map(|i| i.rev);
+                Ok((id, rev))
+            })?;
+            let pinned = self.st(|s| Ok(s.pinned()?.contains(&into)))?;
+            self.st(|s| {
+                let _ = std::fs::remove_file(self.cache.path(into));
+                s.forget_ino(into)?;
+                s.bind_pending(from, &remote_id)?;
+                if pinned {
+                    s.set_pinned(from, true)?;
+                }
+                s.cache_put(&CacheEntry {
+                    ino: from,
+                    rev: base.clone(),
+                    hash: None,
+                    size: 0,
+                    last_access: now,
+                    dirty: true,
+                    base_rev: base.clone(),
+                })?;
+                Ok(())
+            })?;
+            self.rebuild_view()?;
+            self.content_changed(from)?;
+            result = from;
+        }
+        self.rebuild_view()?;
+        Ok(result)
+    }
+
+    /// Fixa ou desafixa (CLI `pin`/`unpin`).
+    pub fn set_pinned(&self, ino: u64, pinned: bool) -> FsResult<()> {
+        self.get(ino).ok_or(FsError::NotFound)?;
+        self.cache.set_pinned(ino, pinned)?;
+        Ok(())
+    }
+
+    /// Arquivos com exclusão retida.
+    pub fn held_deletes(&self) -> Result<u64> {
+        self.st(|s| journal::held_deletes(s))
+    }
+
+    /// Operações ainda não aplicadas no provedor.
+    pub fn pending(&self) -> Result<usize> {
+        self.st(|s| Ok(journal::load(s)?.len()))
+    }
+
+    pub fn root(&self) -> Node {
+        self.get(ROOT_INO).expect("raiz sempre existe na visão")
+    }
+}

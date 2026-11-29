@@ -28,11 +28,11 @@
 
 ## 5. Sistema de arquivos FUSE
 
-- [ ] 5.1 Criar a crate `crates/fuse` com a dependência `fuser` e o esqueleto de `Filesystem` montando um diretório vazio; verificar com `cargo build --workspace` e um teste de montagem e desmontagem num diretório temporário (pulado com aviso sem `/dev/fuse`)
-- [ ] 5.2 Implementar lookup, getattr, readdir e statfs a partir da visão, com respostas imediatas; verificar com teste de integração que lista 5 mil itens do `MemProvider` sem nenhum `download()`
-- [ ] 5.3 Implementar open/read/release com hidratação assíncrona (resposta depois) e leitura do arquivo de cache; verificar com teste de integração em que um `cat` de arquivo grande não bloqueia um `ls` concorrente na mesma montagem
-- [ ] 5.4 Implementar create, write, flush, fsync, setattr (truncate e mtime), mkdir, rename, unlink e rmdir sobre o diário, com `validate_name` na criação e `EROFS` em `download_only`; verificar com testes de integração usando `cp`, `mv`, `rm -r`, gravação por temporário+rename e criação de `relatório: final.txt` num provedor que recusa `:`
-- [ ] 5.5 Implementar a recusa de hidratação para leitores em segundo plano (`ondemand_background_readers`, via `pid` da requisição); verificar com teste de integração em que um processo de nome listado recebe `EIO` num arquivo fora do cache e lê normalmente um arquivo em cache
+- [x] 5.1 Criar a crate `crates/fuse` com a dependência `fuser` e o esqueleto de `Filesystem` montando um diretório vazio; verificar com `cargo build --workspace` e um teste de montagem e desmontagem num diretório temporário (pulado com aviso sem `/dev/fuse`)
+- [x] 5.2 Implementar lookup, getattr, readdir e statfs a partir da visão, com respostas imediatas; verificar com teste de integração que lista 5 mil itens do `MemProvider` sem nenhum `download()`
+- [x] 5.3 Implementar open/read/release com hidratação assíncrona (resposta depois) e leitura do arquivo de cache; verificar com teste de integração em que um `cat` de arquivo grande não bloqueia um `ls` concorrente na mesma montagem
+- [x] 5.4 Implementar create, write, flush, fsync, setattr (truncate e mtime), mkdir, rename, unlink e rmdir sobre o diário, com `validate_name` na criação e `EROFS` em `download_only`; verificar com testes de integração usando `cp`, `mv`, `rm -r`, gravação por temporário+rename e criação de `relatório: final.txt` num provedor que recusa `:`
+- [x] 5.5 Implementar a recusa de hidratação para leitores em segundo plano (`ondemand_background_readers`, via `pid` da requisição); verificar com teste de integração em que um processo de nome listado recebe `EIO` num arquivo fora do cache e lê normalmente um arquivo em cache
 
 ## 6. Daemon, CLI e status
 
