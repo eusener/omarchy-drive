@@ -24,15 +24,15 @@
 ## 4. Painel
 
 - [x] 4.1 Validar no `Model.js` a saída de `versions --json` (id no formato aceito, até 100 itens) e o `mode` e os estados `synced`/`syncing` do `ls`; verificar com testes no node (válido, truncado, malicioso, limite de 100)
-- [ ] 4.2 Abrir o `FileBrowser` para pares espelho (ação "Arquivos" em todos os cartões, ícones de sincronizado e enviando, sem ações de cache no espelho) e acrescentar o menu "⋯" por arquivo com "Copiar link" (mostrando o link na linha no código 3) e "Abrir no navegador"; verificar com `qmllint` e no painel real copiando um link (conferido com `wl-paste`) num par espelho e num sob demanda
-- [ ] 4.3 Acrescentar a lista de versões com "Restaurar" (confirmação inline, passando a versão atual listada), "Salvar cópia", o aviso de "sem versões anteriores" e as mensagens de sucesso e erro na linha; verificar no painel real restaurando e salvando uma versão de um arquivo de teste e desligando a rede para ver o erro
+- [x] 4.2 Abrir o `FileBrowser` para pares espelho (ação "Arquivos" em todos os cartões, ícones de sincronizado e enviando, sem ações de cache no espelho) e acrescentar o menu "⋯" por arquivo com "Copiar link" (mostrando o link na linha no código 3) e "Abrir no navegador"; verificar com `qmllint` e no painel real copiando um link (conferido com `wl-paste`) num par espelho e num sob demanda
+- [x] 4.3 Acrescentar a lista de versões com "Restaurar" (confirmação inline, passando a versão atual listada), "Salvar cópia", o aviso de "sem versões anteriores" e as mensagens de sucesso e erro na linha; verificar no painel real restaurando e salvando uma versão de um arquivo de teste e desligando a rede para ver o erro
 - [x] 4.4 Adicionar as strings novas em `i18n/pt-BR.json` e `i18n/en.json`; verificar com `jq empty` e a conferência das chaves usadas
 
 ## 5. Validação real
 
 - [x] 5.1 Em pastas de teste descartáveis do Google Drive e do OneDrive, nos modos espelho e sob demanda: listar versões, restaurar (conteúdo local atualizado sem cópia de conflito e histórico mantido, conferidos pela API com `curl`), recusa com edição pendente e com remoto alterado, salvar uma versão antiga e copiar e abrir o link; a change só é arquivada com esta tarefa concluída
   - Resultado (2026-11-29): roteiro rodado nos pares de teste `gd-ver` (Drive, espelho), `gd-ver-od` (Drive, sob demanda), `od-ver` (OneDrive, espelho) e `od-ver-od` (OneDrive, sob demanda), todos ok: versões listadas, cópia antiga salva e conferida, recusa com edição em andamento e com remoto alterado por `curl`, restauração com o conteúdo local de volta, histórico conferido pela API e sem cópia de conflito, link copiado (conferido com `wl-paste`) e aberto. A validação revelou e corrigiu dois problemas: a fila do par não era atendida enquanto o disco assentava (a edição subia antes da conferência) e o conflito falso no sob demanda do Drive quando a `version` sobe sozinha depois do envio.
-- [ ] 5.2 Rodar `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `qmllint`, os testes do `Model.js` e atualizar o roadmap; verificar a saída
+- [x] 5.2 Rodar `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `qmllint`, os testes do `Model.js` e atualizar o roadmap; verificar a saída
 
 ## Workflow follow-up
 
